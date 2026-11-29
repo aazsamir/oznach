@@ -239,6 +239,7 @@ class Database:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._init_schema()
+        self._migrate()
         if seed:
             self.seed_defaults()
 
@@ -282,6 +283,20 @@ class Database:
     def _execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self._lock:
             return self._conn.execute(sql, tuple(params))
+
+    def _migrate(self) -> None:
+        """One-off cleanups for databases created by older versions."""
+
+        if self.get_meta("captions_deduped"):
+            return
+        with self.transaction() as conn:
+            # Older versions kept every step-hash variant; keep the newest one
+            # per (scene, step) so displays and exports are unambiguous.
+            conn.execute(
+                "DELETE FROM captions WHERE id NOT IN ("
+                "SELECT MAX(id) FROM captions GROUP BY scene_id, step_id)"
+            )
+        self.set_meta("captions_deduped", "1")
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -690,27 +705,35 @@ class Database:
         usage: dict[str, Any] | None = None,
         latency_ms: int | None = None,
     ) -> Caption:
-        self._execute(
-            "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
-            "prompt, model, text, usage, latency_ms, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(scene_id, step_id, step_hash) DO UPDATE SET "
-            "text = excluded.text, model = excluded.model, usage = excluded.usage, "
-            "latency_ms = excluded.latency_ms, created_at = excluded.created_at",
-            (
-                scene_id,
-                step_id,
-                step_name,
-                step_hash,
-                method,
-                prompt,
-                model,
-                text,
-                json.dumps(usage) if usage else None,
-                latency_ms,
-                _now(),
-            ),
-        )
+        with self.transaction() as conn:
+            # A step is identified by its id; a new step hash means the prompt
+            # or model changed, so the previous result is superseded. Keeping
+            # it around would show stale captions next to the new one.
+            conn.execute(
+                "DELETE FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash != ?",
+                (scene_id, step_id, step_hash),
+            )
+            conn.execute(
+                "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
+                "prompt, model, text, usage, latency_ms, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(scene_id, step_id, step_hash) DO UPDATE SET "
+                "text = excluded.text, model = excluded.model, usage = excluded.usage, "
+                "latency_ms = excluded.latency_ms, created_at = excluded.created_at",
+                (
+                    scene_id,
+                    step_id,
+                    step_name,
+                    step_hash,
+                    method,
+                    prompt,
+                    model,
+                    text,
+                    json.dumps(usage) if usage else None,
+                    latency_ms,
+                    _now(),
+                ),
+            )
         row = self._query_one(
             "SELECT * FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash = ?",
             (scene_id, step_id, step_hash),

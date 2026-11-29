@@ -267,6 +267,31 @@ function buildSceneTimeline(detail, video) {
   return timeline;
 }
 
+function renderSceneTags(box, scene) {
+  box.replaceChildren(
+    ...(scene.tags || []).map((tag) => el("span", { class: "tag" }, tag.tag.name))
+  );
+}
+
+function renderSceneCaptions(box, scene) {
+  box.replaceChildren(
+    ...(scene.captions || [])
+      .filter((caption) => caption.method !== "tags")
+      .map((caption) =>
+        el(
+          "div",
+          { class: "caption" },
+          el("div", { class: "step" }, caption.step_name || caption.step_id),
+          el("div", { class: "text" }, caption.text)
+        )
+      )
+  );
+}
+
+function sceneTimeLabel(scene) {
+  return `${fmtTime(scene.start)} → ${fmtTime(scene.end)} (${fmtTime(scene.end - scene.start)})`;
+}
+
 async function openMedia(id) {
   showView("media");
   $("#media-detail").replaceChildren(el("div", { class: "output" }, "loading…"));
@@ -310,40 +335,32 @@ async function openMedia(id) {
     const tpl = $("#tpl-scene").content.cloneNode(true);
     const article = tpl.querySelector(".scene");
     article.querySelector(".scene-title").textContent = `Scene ${scene.idx + 1}`;
-    article.querySelector(".scene-time").textContent =
-      `${fmtTime(scene.start)} → ${fmtTime(scene.end)} (${fmtTime(scene.end - scene.start)})`;
+    article.querySelector(".scene-time").textContent = sceneTimeLabel(scene);
     const img = article.querySelector(".scene-thumb");
     img.src = `/api/scenes/${scene.id}/keyframe`;
     img.onerror = () => { img.style.opacity = "0.15"; };
-    const tagsBox = article.querySelector(".scene-tags");
-    for (const tag of scene.tags) {
-      tagsBox.append(el("span", { class: "tag" }, tag.tag.name));
-    }
-    const captionsBox = article.querySelector(".scene-captions");
-    for (const caption of scene.captions) {
-      if (caption.method === "tags") continue;
-      captionsBox.append(
-        el(
-          "div",
-          { class: "caption" },
-          el("div", { class: "step" }, caption.step_name || caption.step_id),
-          el("div", { class: "text" }, caption.text)
-        )
-      );
-    }
+    renderSceneTags(article.querySelector(".scene-tags"), scene);
+    renderSceneCaptions(article.querySelector(".scene-captions"), scene);
     article.querySelector(".recaption").addEventListener("click", async (event) => {
       const button = event.currentTarget;
       button.disabled = true;
       button.textContent = "working…";
       try {
-        await api(`/api/scenes/${scene.id}/caption`, {
+        const updated = await api(`/api/scenes/${scene.id}/caption`, {
           method: "POST",
           body: JSON.stringify({ force: true }),
         });
+        // Update just this card from the response: no full reload, no stale
+        // fetch, and the video keeps its playback position.
+        article.querySelector(".scene-time").textContent = sceneTimeLabel(updated);
+        renderSceneTags(article.querySelector(".scene-tags"), updated);
+        renderSceneCaptions(article.querySelector(".scene-captions"), updated);
+        const index = (state.detail?.scenes || []).findIndex((item) => item.id === scene.id);
+        if (index >= 0) state.detail.scenes[index] = updated;
         toast("scene re-captioned", "ok");
-        openMedia(id);
       } catch (error) {
         toast(`error: ${error.message}`, "bad");
+      } finally {
         button.disabled = false;
         button.textContent = "Re-caption";
       }

@@ -223,3 +223,47 @@ def test_iter_media_ids_batches(db: Database):
 
     db.set_media_status(2, MediaStatus.DONE)
     assert list(db.iter_media_ids(status=MediaStatus.DONE)) == [2]
+
+
+def test_new_step_hash_supersedes_old_caption(db: Database):
+    item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
+    scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
+    base = dict(
+        step_id="describe",
+        step_name="Describe",
+        method="image",
+        prompt="p",
+        model="m",
+    )
+    db.upsert_caption(scene.id, step_hash="old", text="old text", **base)
+    db.upsert_caption(scene.id, step_hash="new", text="new text", **base)
+    captions = db.get_captions(scene.id)
+    assert len(captions) == 1
+    assert captions[0].step_hash == "new"
+    assert captions[0].text == "new text"
+    # The old hash is no longer cached, but the new one is.
+    assert db.get_caption(scene.id, "describe", "old") is None
+    assert db.get_caption(scene.id, "describe", "new") is not None
+
+
+def test_migration_dedupes_historical_captions(db: Database, settings):
+    item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
+    scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
+    base = dict(
+        step_id="describe",
+        step_name="Describe",
+        method="image",
+        prompt="p",
+        model="m",
+    )
+    db.upsert_caption(scene.id, step_hash="a", text="first", **base)
+    # Simulate a legacy duplicate row inserted without superseding.
+    db._execute(
+        "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
+        "prompt, model, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (scene.id, "describe", "Describe", "b", "image", "p", "m", "second", "now"),
+    )
+    db.set_meta("captions_deduped", "")
+    db._migrate()
+    captions = db.get_captions(scene.id)
+    assert [caption.text for caption in captions] == ["second"]

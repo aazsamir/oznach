@@ -1,0 +1,563 @@
+/* oznach web UI - vanilla JS, no build step. */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const state = {
+  media: [],
+  tags: [],
+  pipeline: null,
+  jobs: [],
+  detail: null,
+};
+
+/* ------------------------------------------------------------------ utils */
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const body = await response.json();
+      detail = body.detail || JSON.stringify(body);
+    } catch (_) {
+      /* ignore */
+    }
+    throw new Error(`${response.status}: ${detail}`);
+  }
+  if (response.status === 204) return null;
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("application/json")) return response.json();
+  return response.text();
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "class") node.className = value;
+    else if (key === "dataset") Object.assign(node.dataset, value);
+    else if (key.startsWith("on") && typeof value === "function") {
+      node.addEventListener(key.slice(2).toLowerCase(), value);
+    } else if (value !== null && value !== undefined && value !== false) {
+      node.setAttribute(key, value === true ? "" : value);
+    }
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function fmtTime(seconds) {
+  if (seconds === null || seconds === undefined) return "";
+  const total = Math.max(0, Number(seconds));
+  const m = Math.floor(total / 60);
+  const s = (total % 60).toFixed(1).padStart(4, "0");
+  return `${m}:${s}`;
+}
+
+function toast(message, kind = "info") {
+  const node = el("div", { class: `toast ${kind}` }, message);
+  document.body.append(node);
+  setTimeout(() => node.remove(), 4000);
+}
+
+/* --------------------------------------------------------------- routing */
+function showView(name) {
+  $$(".view").forEach((view) => view.classList.remove("active"));
+  const target = $(`#view-${name}`);
+  if (target) target.classList.add("active");
+  $$("nav button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.view === name);
+  });
+}
+
+function route() {
+  const hash = location.hash.replace(/^#\/?/, "") || "dashboard";
+  const [view, param] = hash.split("/");
+  if (view === "media" && param) {
+    openMedia(Number(param));
+    return;
+  }
+  showView(view);
+  if (view === "dashboard") loadDashboard();
+  if (view === "pipeline") loadPipeline();
+  if (view === "tags") loadTags();
+  if (view === "jobs") loadJobs();
+}
+
+/* ------------------------------------------------------------- dashboard */
+async function loadStats() {
+  try {
+    const stats = await api("/api/stats");
+    const cards = [
+      ["media", stats.media],
+      ["done", stats.media_done],
+      ["errors", stats.media_error],
+      ["scenes", stats.scenes],
+      ["captions", stats.captions],
+      ["tags", stats.tags],
+      ["scene tags", stats.scene_tags],
+    ];
+    const container = $("#stat-cards");
+    container.replaceChildren(
+      ...cards.map(([label, value]) =>
+        el("div", { class: "card" }, el("div", { class: "value" }, value), el("div", { class: "label" }, label))
+      )
+    );
+  } catch (error) {
+    $("#stat-cards").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
+  }
+}
+
+function mediaThumb(item) {
+  return `/api/media/${item.id}/thumbnail`;
+}
+
+async function loadMedia() {
+  const query = $("#media-filter").value.trim();
+  const status = $("#media-status").value;
+  const params = new URLSearchParams({ limit: "200" });
+  if (query) params.set("query", query);
+  if (status) params.set("status", status);
+  try {
+    state.media = await api(`/api/media?${params.toString()}`);
+  } catch (error) {
+    $("#media-list").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
+    return;
+  }
+  const list = $("#media-list");
+  if (!state.media.length) {
+    list.replaceChildren(el("div", { class: "output" }, "no media yet — ingest some paths above"));
+    return;
+  }
+  list.replaceChildren(
+    ...state.media.map((item) =>
+      el(
+        "div",
+        { class: "media-row", onclick: () => { location.hash = `#/media/${item.id}`; } },
+        el("img", { class: "thumb", src: mediaThumb(item), loading: "lazy", alt: "" }),
+        el(
+          "div",
+          { class: "info" },
+          el("div", { class: "path" }, item.path),
+          el(
+            "div",
+            { class: "meta" },
+            `${item.kind} · ${item.scene_count} scenes · ${item.caption_count} captions`,
+            item.duration ? ` · ${fmtTime(item.duration)}` : ""
+          )
+        ),
+        el("span", { class: `badge ${item.status}` }, item.status)
+      )
+    )
+  );
+}
+
+async function loadDashboard() {
+  await Promise.all([loadStats(), loadMedia()]);
+}
+
+/* ---------------------------------------------------------- media detail */
+async function openMedia(id) {
+  showView("media");
+  $("#media-detail").replaceChildren(el("div", { class: "output" }, "loading…"));
+  let detail;
+  try {
+    detail = await api(`/api/media/${id}`);
+  } catch (error) {
+    $("#media-detail").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
+    return;
+  }
+  state.detail = detail;
+  $("#media-title").textContent = detail.path.split("/").pop();
+  const container = $("#media-detail");
+  const children = [];
+  children.push(
+    el(
+      "div",
+      { class: "row" },
+      el("span", { class: `badge ${detail.status}` }, detail.status),
+      el("span", { class: "meta" }, `${detail.kind} · ${detail.width || "?"}×${detail.height || "?"}`),
+      detail.duration ? el("span", { class: "meta" }, fmtTime(detail.duration)) : null,
+      el("a", { class: "button", href: `/api/media/${detail.id}/file`, target: "_blank" }, "Open file")
+    )
+  );
+  if (detail.kind === "video") {
+    children.push(
+      el("video", { src: `/api/media/${detail.id}/file`, controls: true, style: "width:100%;max-height:420px;margin-top:12px;border-radius:8px;" })
+    );
+  }
+  if (!detail.scenes.length) {
+    children.push(el("div", { class: "output" }, "No scenes yet — press 'Re-detect scenes'."));
+  }
+  for (const scene of detail.scenes) {
+    const tpl = $("#tpl-scene").content.cloneNode(true);
+    const article = tpl.querySelector(".scene");
+    article.querySelector(".scene-title").textContent = `Scene ${scene.idx + 1}`;
+    article.querySelector(".scene-time").textContent =
+      `${fmtTime(scene.start)} → ${fmtTime(scene.end)} (${fmtTime(scene.end - scene.start)})`;
+    const img = article.querySelector(".scene-thumb");
+    img.src = `/api/scenes/${scene.id}/keyframe`;
+    img.onerror = () => { img.style.opacity = "0.15"; };
+    const tagsBox = article.querySelector(".scene-tags");
+    for (const tag of scene.tags) {
+      tagsBox.append(el("span", { class: "tag" }, tag.tag.name));
+    }
+    const captionsBox = article.querySelector(".scene-captions");
+    for (const caption of scene.captions) {
+      if (caption.method === "tags") continue;
+      captionsBox.append(
+        el(
+          "div",
+          { class: "caption" },
+          el("div", { class: "step" }, caption.step_name || caption.step_id),
+          el("div", { class: "text" }, caption.text)
+        )
+      );
+    }
+    article.querySelector(".recaption").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      button.textContent = "working…";
+      try {
+        await api(`/api/scenes/${scene.id}/caption`, {
+          method: "POST",
+          body: JSON.stringify({ force: true }),
+        });
+        toast("scene re-captioned", "ok");
+        openMedia(id);
+      } catch (error) {
+        toast(`error: ${error.message}`, "bad");
+        button.disabled = false;
+        button.textContent = "Re-caption";
+      }
+    });
+    children.push(article);
+  }
+  container.replaceChildren(...children);
+}
+
+/* ------------------------------------------------------------- pipeline */
+async function loadPipeline() {
+  try {
+    state.pipeline = await api("/api/pipeline");
+    $("#pipeline-json").value = JSON.stringify(state.pipeline, null, 2);
+    $("#pipeline-output").textContent = "";
+  } catch (error) {
+    $("#pipeline-output").textContent = `error: ${error.message}`;
+  }
+}
+
+async function savePipeline() {
+  const raw = $("#pipeline-json").value;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    $("#pipeline-output").textContent = `invalid JSON: ${error.message}`;
+    return;
+  }
+  try {
+    const saved = await api("/api/pipeline", { method: "PUT", body: JSON.stringify(parsed) });
+    state.pipeline = saved;
+    $("#pipeline-json").value = JSON.stringify(saved, null, 2);
+    $("#pipeline-output").textContent = "saved";
+    toast("pipeline saved", "ok");
+  } catch (error) {
+    $("#pipeline-output").textContent = `error: ${error.message}`;
+  }
+}
+
+/* ------------------------------------------------------------------ tags */
+async function loadTags() {
+  const query = $("#tag-filter").value.trim();
+  const params = new URLSearchParams({ limit: "5000" });
+  if (query) params.set("query", query);
+  try {
+    state.tags = await api(`/api/tags?${params.toString()}`);
+  } catch (error) {
+    $("#tag-list").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
+    return;
+  }
+  $("#tag-list").replaceChildren(
+    ...state.tags.map((tag) =>
+      el(
+        "span",
+        { class: "tag-chip" },
+        el("span", {}, tag.name),
+        tag.category ? el("span", { class: "cat" }, tag.category) : null,
+        el(
+          "button",
+          {
+            title: "delete",
+            onclick: async () => {
+              try {
+                await api(`/api/tags/${tag.id}`, { method: "DELETE" });
+                loadTags();
+              } catch (error) {
+                toast(`error: ${error.message}`, "bad");
+              }
+            },
+          },
+          "×"
+        )
+      )
+    )
+  );
+}
+
+async function addTag(event) {
+  event.preventDefault();
+  const name = $("#tag-name").value.trim();
+  if (!name) return;
+  try {
+    await api("/api/tags/one", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        category: $("#tag-category").value.trim() || null,
+        description: $("#tag-description").value.trim() || null,
+      }),
+    });
+    $("#tag-name").value = "";
+    $("#tag-category").value = "";
+    $("#tag-description").value = "";
+    loadTags();
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
+  }
+}
+
+function exportTags() {
+  const payload = state.tags.map((tag) => ({
+    name: tag.name,
+    category: tag.category,
+    description: tag.description,
+    enabled: tag.enabled,
+  }));
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = el("a", { href: url, download: "oznach-tags.json" });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function importTags(file) {
+  const text = await file.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    toast(`invalid JSON: ${error.message}`, "bad");
+    return;
+  }
+  const tags = Array.isArray(parsed) ? parsed : parsed.tags || [];
+  try {
+    await api("/api/tags", { method: "POST", body: JSON.stringify({ tags, replace: false }) });
+    toast(`imported ${tags.length} tags`, "ok");
+    loadTags();
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
+  }
+}
+
+/* ------------------------------------------------------------------ jobs */
+async function loadJobs() {
+  try {
+    state.jobs = await api("/api/jobs?limit=100");
+  } catch (error) {
+    $("#job-list").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
+    return;
+  }
+  renderJobs();
+}
+
+function renderJobs() {
+  const list = $("#job-list");
+  if (!state.jobs.length) {
+    list.replaceChildren(el("div", { class: "output" }, "no jobs yet"));
+    return;
+  }
+  list.replaceChildren(
+    ...state.jobs.map((job) => {
+      const total = job.total || 0;
+      const progress = total ? Math.min(100, ((job.done + job.failed) / total) * 100) : 0;
+      return el(
+        "div",
+        { class: "job-row" },
+        el("span", { class: `badge ${job.status}` }, job.status),
+        el("span", { class: "meta" }, `#${job.id} ${job.kind}`),
+        el("div", { class: "progress" }, el("span", { style: `width:${progress}%` })),
+        el("span", { class: "meta" }, `${job.done}/${total}${job.failed ? ` (${job.failed} failed)` : ""}`),
+        ["queued", "running"].includes(job.status)
+          ? el(
+              "button",
+              {
+                class: "danger",
+                onclick: async () => {
+                  try {
+                    await api(`/api/jobs/${job.id}/cancel`, { method: "POST" });
+                    loadJobs();
+                  } catch (error) {
+                    toast(`error: ${error.message}`, "bad");
+                  }
+                },
+              },
+              "Cancel"
+            )
+          : null
+      );
+    })
+  );
+}
+
+async function startRun() {
+  const params = {};
+  const limit = $("#job-limit").value;
+  if (limit) params.limit = Number(limit);
+  if ($("#job-force").checked) params.force = true;
+  try {
+    await api("/api/jobs", { method: "POST", body: JSON.stringify({ kind: "run", params }) });
+    toast("run job queued", "ok");
+    loadJobs();
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
+  }
+}
+
+/* ------------------------------------------------------------------ SSE */
+function connectEvents() {
+  const status = $("#conn-status");
+  const source = new EventSource("/api/jobs/events/stream");
+  source.onopen = () => {
+    status.textContent = "live";
+    status.className = "status ok";
+  };
+  source.onerror = () => {
+    status.textContent = "reconnecting…";
+    status.className = "status bad";
+  };
+  source.onmessage = (event) => {
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch (_) {
+      return;
+    }
+    if (payload.type === "job_finished" || payload.type === "job_queued") {
+      loadJobs();
+    }
+    if (payload.type === "media_progress") {
+      loadStats();
+    }
+  };
+}
+
+/* --------------------------------------------------------------- binding */
+function bind() {
+  $$("nav button").forEach((button) => {
+    button.addEventListener("click", () => {
+      location.hash = `#/${button.dataset.view}`;
+    });
+  });
+  window.addEventListener("hashchange", route);
+
+  $("#ingest-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const path = $("#ingest-path").value.trim();
+    if (!path) return;
+    const extensions = $("#ingest-ext").value
+      .split(",")
+      .map((ext) => ext.trim())
+      .filter(Boolean);
+    $("#ingest-output").textContent = "ingesting…";
+    try {
+      const items = await api("/api/media/ingest", {
+        method: "POST",
+        body: JSON.stringify({
+          paths: [path],
+          recursive: $("#ingest-recursive").checked,
+          extensions: extensions.length ? extensions : null,
+        }),
+      });
+      $("#ingest-output").textContent = `ingested ${items.length} file(s)`;
+      loadDashboard();
+    } catch (error) {
+      $("#ingest-output").textContent = `error: ${error.message}`;
+    }
+  });
+
+  $("#media-refresh").addEventListener("click", loadMedia);
+  $("#media-filter").addEventListener("input", () => {
+    clearTimeout(bind._timer);
+    bind._timer = setTimeout(loadMedia, 250);
+  });
+  $("#media-status").addEventListener("change", loadMedia);
+
+  $("#media-back").addEventListener("click", () => {
+    location.hash = "#/dashboard";
+  });
+  $("#media-prepare").addEventListener("click", async () => {
+    if (!state.detail) return;
+    try {
+      await api(`/api/media/${state.detail.id}/prepare?force=true`, { method: "POST" });
+      toast("scenes re-detected", "ok");
+      openMedia(state.detail.id);
+    } catch (error) {
+      toast(`error: ${error.message}`, "bad");
+    }
+  });
+
+  $("#pipeline-reload").addEventListener("click", loadPipeline);
+  $("#pipeline-save").addEventListener("click", savePipeline);
+  $("#pipeline-reset").addEventListener("click", async () => {
+    if (!confirm("Reset the pipeline to defaults?")) return;
+    try {
+      const pipeline = await api("/api/pipeline/reset", { method: "POST" });
+      state.pipeline = pipeline;
+      $("#pipeline-json").value = JSON.stringify(pipeline, null, 2);
+      toast("pipeline reset", "ok");
+    } catch (error) {
+      toast(`error: ${error.message}`, "bad");
+    }
+  });
+
+  $("#tag-refresh").addEventListener("click", loadTags);
+  $("#tag-filter").addEventListener("input", () => {
+    clearTimeout(bind._tagTimer);
+    bind._tagTimer = setTimeout(loadTags, 250);
+  });
+  $("#tag-form").addEventListener("submit", addTag);
+  $("#tag-export").addEventListener("click", exportTags);
+  $("#tag-import").addEventListener("click", () => $("#tag-file").click());
+  $("#tag-file").addEventListener("change", (event) => {
+    const file = event.target.files[0];
+    if (file) importTags(file);
+    event.target.value = "";
+  });
+
+  $("#job-refresh").addEventListener("click", loadJobs);
+  $("#job-run").addEventListener("click", startRun);
+
+  $("#export-preview-btn").addEventListener("click", async () => {
+    try {
+      const text = await api("/api/export?format=jsonl");
+      const lines = text.split("\n").filter(Boolean).slice(0, 3);
+      $("#export-preview").textContent = lines
+        .map((line) => JSON.stringify(JSON.parse(line), null, 2))
+        .join("\n---\n");
+    } catch (error) {
+      $("#export-preview").textContent = `error: ${error.message}`;
+    }
+  });
+}
+
+bind();
+route();
+connectEvents();

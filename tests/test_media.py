@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from oznach import media as media_mod
+from oznach.schemas import MediaKind, SceneDetection
+from tests.conftest import requires_ffmpeg
+
+
+def test_kind_from_extension():
+    assert media_mod.kind_from_extension("a.JPG") is MediaKind.IMAGE
+    assert media_mod.kind_from_extension("a.mp4") is MediaKind.VIDEO
+    assert media_mod.kind_from_extension("a.txt") is None
+
+
+@requires_ffmpeg
+def test_probe_image(image_file: Path):
+    info = media_mod.probe(image_file)
+    assert info.kind is MediaKind.IMAGE
+    assert info.width == 64
+    assert info.height == 64
+
+
+@requires_ffmpeg
+def test_probe_video(video_file: Path):
+    info = media_mod.probe(video_file)
+    assert info.kind is MediaKind.VIDEO
+    assert info.duration and info.duration > 2.0
+    assert info.has_video
+
+
+def test_probe_missing_file(tmp_path: Path):
+    with pytest.raises(media_mod.MediaError):
+        media_mod.probe(tmp_path / "nope.mp4")
+
+
+def test_merge_short():
+    spans = [(0.0, 0.4), (0.4, 3.0), (3.0, 3.2), (3.2, 6.0)]
+    merged = media_mod._merge_short(spans, 1.0)
+    assert merged[0][0] == 0.0
+    assert merged[-1][1] == 6.0
+    assert all(end - start >= 1.0 for start, end in merged)
+
+
+def test_split_long():
+    spans = [(0.0, 10.0)]
+    split = media_mod._split_long(spans, 4.0)
+    assert len(split) == 3
+    assert split[0][0] == 0.0
+    assert split[-1][1] == 10.0
+
+
+def test_split_long_none():
+    spans = [(0.0, 10.0)]
+    assert media_mod._split_long(spans, None) == spans
+
+
+@requires_ffmpeg
+def test_detect_scenes_disabled(video_file: Path):
+    spans = media_mod.detect_scenes(video_file, 3.0, SceneDetection(enabled=False))
+    assert spans == [(0.0, 3.0)]
+
+
+@requires_ffmpeg
+def test_detect_scenes_finds_cut(video_file: Path):
+    spans = media_mod.detect_scenes(
+        video_file, 3.0, SceneDetection(enabled=True, threshold=0.1, min_scene_seconds=0.2)
+    )
+    assert len(spans) >= 2
+    assert spans[0][0] == 0.0
+    assert spans[-1][1] == pytest.approx(3.0, abs=0.2)
+
+
+@requires_ffmpeg
+def test_extract_frame(video_file: Path, tmp_path: Path):
+    dest = tmp_path / "frame.jpg"
+    media_mod.extract_frame(video_file, 1.0, dest)
+    assert dest.exists()
+    assert dest.stat().st_size > 0
+
+
+@requires_ffmpeg
+def test_extract_frames(video_file: Path, tmp_path: Path):
+    frames = media_mod.extract_frames(video_file, 0.0, 2.0, 3, tmp_path / "frames")
+    assert len(frames) == 3
+    assert all(frame.exists() for frame in frames)
+
+
+@requires_ffmpeg
+def test_extract_frame_max_side(image_file: Path, tmp_path: Path):
+    dest = tmp_path / "scaled.jpg"
+    media_mod.extract_frame(image_file, 0.0, dest, max_side=32)
+    info = media_mod.probe(dest)
+    assert info.width <= 32
+
+
+def test_unique_stem():
+    assert media_mod.unique_stem("/a/b/some file!.mp4") == "some_file_"
+    assert media_mod.unique_stem("simple.mp4") == "simple"
+
+
+def test_require_ffmpeg():
+    # ffmpeg is present in the test environment; this should not raise.
+    media_mod.require_ffmpeg()
+
+
+@requires_ffmpeg
+def test_extract_single_frame(video_file: Path, tmp_path: Path):
+    frames = media_mod.extract_frames(video_file, 0.0, 1.0, 1, tmp_path / "single")
+    assert len(frames) == 1
+    assert frames[0].exists()

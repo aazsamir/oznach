@@ -1,0 +1,970 @@
+"""SQLite persistence layer.
+
+The database is the single source of truth: the pipeline, the tag vocabulary,
+media items, detected scenes, captions and jobs all live here. Media itself is
+never copied into the database - only paths are stored.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import defaults
+from .schemas import (
+    Caption,
+    Job,
+    JobKind,
+    JobStatus,
+    MediaDetail,
+    MediaItem,
+    MediaKind,
+    MediaStatus,
+    Pipeline,
+    Scene,
+    SceneDetail,
+    SceneStatus,
+    SceneTag,
+    Stats,
+    Tag,
+    TagUpsert,
+)
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    size INTEGER,
+    mtime REAL,
+    duration REAL,
+    width INTEGER,
+    height INTEGER,
+    codec TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_status ON media(status);
+
+CREATE TABLE IF NOT EXISTS scenes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    start REAL NOT NULL,
+    end REAL NOT NULL,
+    keyframe TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    UNIQUE(media_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_scenes_media ON scenes(media_id, idx);
+
+CREATE TABLE IF NOT EXISTS captions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+    step_id TEXT NOT NULL,
+    step_name TEXT,
+    step_hash TEXT NOT NULL,
+    method TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    model TEXT,
+    text TEXT NOT NULL,
+    usage TEXT,
+    latency_ms INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(scene_id, step_id, step_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_captions_scene ON captions(scene_id);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    category TEXT,
+    description TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS scene_tags (
+    scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    confidence REAL,
+    source TEXT,
+    PRIMARY KEY (scene_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_scene_tags_tag ON scene_tags(tag_id);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    params TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',
+    total INTEGER NOT NULL DEFAULT 0,
+    done INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+"""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _row_to_media(row: sqlite3.Row) -> MediaItem:
+    return MediaItem(
+        id=row["id"],
+        path=row["path"],
+        kind=MediaKind(row["kind"]),
+        size=row["size"],
+        mtime=row["mtime"],
+        duration=row["duration"],
+        width=row["width"],
+        height=row["height"],
+        codec=row["codec"],
+        status=MediaStatus(row["status"]),
+        error=row["error"],
+        scene_count=row["scene_count"] if "scene_count" in row.keys() else 0,
+        caption_count=row["caption_count"] if "caption_count" in row.keys() else 0,
+        created_at=_parse_dt(row["created_at"]),
+        updated_at=_parse_dt(row["updated_at"]),
+    )
+
+
+def _row_to_scene(row: sqlite3.Row) -> Scene:
+    return Scene(
+        id=row["id"],
+        media_id=row["media_id"],
+        idx=row["idx"],
+        start=row["start"],
+        end=row["end"],
+        keyframe=row["keyframe"],
+        status=SceneStatus(row["status"]),
+        error=row["error"],
+    )
+
+
+def _row_to_caption(row: sqlite3.Row) -> Caption:
+    usage = None
+    if row["usage"]:
+        try:
+            usage = json.loads(row["usage"])
+        except json.JSONDecodeError:
+            usage = None
+    return Caption(
+        id=row["id"],
+        scene_id=row["scene_id"],
+        step_id=row["step_id"],
+        step_name=row["step_name"],
+        step_hash=row["step_hash"],
+        method=row["method"],
+        prompt=row["prompt"],
+        model=row["model"],
+        text=row["text"],
+        usage=usage,
+        latency_ms=row["latency_ms"],
+        created_at=_parse_dt(row["created_at"]),
+    )
+
+
+def _row_to_tag(row: sqlite3.Row) -> Tag:
+    return Tag(
+        id=row["id"],
+        name=row["name"],
+        category=row["category"],
+        description=row["description"],
+        enabled=bool(row["enabled"]),
+    )
+
+
+def _row_to_job(row: sqlite3.Row) -> Job:
+    try:
+        params = json.loads(row["params"] or "{}")
+    except json.JSONDecodeError:
+        params = {}
+    return Job(
+        id=row["id"],
+        kind=JobKind(row["kind"]),
+        params=params,
+        status=JobStatus(row["status"]),
+        total=row["total"],
+        done=row["done"],
+        failed=row["failed"],
+        error=row["error"],
+        cancel_requested=bool(row["cancel_requested"]),
+        created_at=_parse_dt(row["created_at"]),
+        started_at=_parse_dt(row["started_at"]),
+        finished_at=_parse_dt(row["finished_at"]),
+    )
+
+
+class Database:
+    """Thread-safe, synchronous SQLite wrapper."""
+
+    def __init__(self, path: str | Path, *, seed: bool = True) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._init_schema()
+        if seed:
+            self.seed_defaults()
+
+    # -- plumbing ----------------------------------------------------------
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> Database:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
+    def _query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return list(self._conn.execute(sql, tuple(params)).fetchall())
+
+    def _query_one(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).fetchone()
+
+    def _cursor(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        """Return a cursor for streaming; the caller must consume it promptly."""
+
+        with self._lock:
+            return self._conn.execute(sql, tuple(params))
+
+    def _execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params))
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+
+    # -- meta --------------------------------------------------------------
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        row = self._query_one("SELECT value FROM meta WHERE key = ?", (key,))
+        return row["value"] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    # -- pipeline ----------------------------------------------------------
+    def get_pipeline(self) -> Pipeline:
+        raw = self.get_meta("pipeline")
+        if not raw:
+            return defaults.default_pipeline()
+        return Pipeline.model_validate_json(raw)
+
+    def set_pipeline(self, pipeline: Pipeline) -> None:
+        self.set_meta("pipeline", pipeline.model_dump_json())
+
+    def reset_pipeline(self) -> Pipeline:
+        pipeline = defaults.default_pipeline()
+        self.set_pipeline(pipeline)
+        return pipeline
+
+    # -- tags --------------------------------------------------------------
+    def seed_defaults(self) -> None:
+        """Install the default pipeline and tag vocabulary if missing."""
+
+        if not self.get_meta("pipeline"):
+            self.set_pipeline(defaults.default_pipeline())
+        if not self.get_meta("tags_seeded"):
+            self.upsert_tags(
+                [
+                    TagUpsert(name=name, category=category, description=description)
+                    for name, category, description in defaults.DEFAULT_TAG_VOCABULARY
+                ]
+            )
+            self.set_meta("tags_seeded", "1")
+
+    def list_tags(
+        self, *, query: str | None = None, enabled_only: bool = False, limit: int = 1000
+    ) -> list[Tag]:
+        sql = "SELECT * FROM tags"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if query:
+            clauses.append("(name LIKE ? OR description LIKE ?)")
+            params.extend([f"%{query}%", f"%{query}%"])
+        if enabled_only:
+            clauses.append("enabled = 1")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY name LIMIT ?"
+        params.append(limit)
+        return [_row_to_tag(row) for row in self._query(sql, params)]
+
+    def get_tag(self, tag_id: int) -> Tag | None:
+        row = self._query_one("SELECT * FROM tags WHERE id = ?", (tag_id,))
+        return _row_to_tag(row) if row else None
+
+    def get_tags_by_names(self, names: Iterable[str]) -> dict[str, Tag]:
+        names = [name for name in names if name]
+        if not names:
+            return {}
+        placeholders = ",".join("?" for _ in names)
+        rows = self._query(f"SELECT * FROM tags WHERE name IN ({placeholders})", names)
+        return {row["name"]: _row_to_tag(row) for row in rows}
+
+    def upsert_tag(self, tag: TagUpsert) -> Tag:
+        self._execute(
+            "INSERT INTO tags(name, category, description, enabled) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET "
+            "category = excluded.category, description = excluded.description, "
+            "enabled = excluded.enabled",
+            (tag.name, tag.category, tag.description, int(tag.enabled)),
+        )
+        row = self._query_one("SELECT * FROM tags WHERE name = ?", (tag.name,))
+        assert row is not None
+        return _row_to_tag(row)
+
+    def upsert_tags(self, tags: Iterable[TagUpsert], *, replace: bool = False) -> int:
+        tags = list(tags)
+        with self.transaction() as conn:
+            if replace:
+                conn.execute("DELETE FROM tags")
+            for tag in tags:
+                conn.execute(
+                    "INSERT INTO tags(name, category, description, enabled) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET "
+                    "category = excluded.category, "
+                    "description = excluded.description, "
+                    "enabled = excluded.enabled",
+                    (tag.name, tag.category, tag.description, int(tag.enabled)),
+                )
+        return len(tags)
+
+    def delete_tag(self, tag_id: int) -> bool:
+        cursor = self._execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+        return cursor.rowcount > 0
+
+    def get_scene_tags(self, scene_id: int) -> list[SceneTag]:
+        rows = self._query(
+            "SELECT t.*, st.confidence AS st_confidence, st.source AS st_source "
+            "FROM scene_tags st JOIN tags t ON t.id = st.tag_id "
+            "WHERE st.scene_id = ? ORDER BY t.name",
+            (scene_id,),
+        )
+        return [
+            SceneTag(
+                tag=_row_to_tag(row),
+                confidence=row["st_confidence"],
+                source=row["st_source"],
+            )
+            for row in rows
+        ]
+
+    def set_scene_tags(
+        self,
+        scene_id: int,
+        tags: Iterable[tuple[str, float | None]],
+        *,
+        source: str,
+        replace_source: bool = True,
+        allow_new: bool = False,
+        category: str | None = None,
+    ) -> int:
+        """Attach tags to a scene, creating unknown tags when ``allow_new``."""
+
+        pairs = [(name, confidence) for name, confidence in tags if name]
+        with self.transaction() as conn:
+            if replace_source:
+                conn.execute(
+                    "DELETE FROM scene_tags WHERE scene_id = ? AND source = ?",
+                    (scene_id, source),
+                )
+            if not pairs:
+                return 0
+            names = [name for name, _ in pairs]
+            placeholders = ",".join("?" for _ in names)
+            rows = conn.execute(
+                f"SELECT id, name FROM tags WHERE name IN ({placeholders})", names
+            ).fetchall()
+            known = {row["name"]: row["id"] for row in rows}
+            for name, confidence in pairs:
+                tag_id = known.get(name)
+                if tag_id is None:
+                    if not allow_new:
+                        continue
+                    cursor = conn.execute(
+                        "INSERT INTO tags(name, category, enabled) VALUES (?, ?, 1)",
+                        (name, category),
+                    )
+                    tag_id = int(cursor.lastrowid)
+                    known[name] = tag_id
+                conn.execute(
+                    "INSERT INTO scene_tags(scene_id, tag_id, confidence, source) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(scene_id, tag_id) DO UPDATE SET "
+                    "confidence = excluded.confidence, source = excluded.source",
+                    (scene_id, tag_id, confidence, source),
+                )
+        return len(pairs)
+
+    # -- media -------------------------------------------------------------
+    def upsert_media(
+        self,
+        path: str,
+        kind: MediaKind,
+        *,
+        size: int | None = None,
+        mtime: float | None = None,
+        duration: float | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        codec: str | None = None,
+    ) -> tuple[MediaItem, bool]:
+        """Insert or refresh a media row. Returns ``(item, created)``."""
+
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM media WHERE path = ?", (path,)).fetchone()
+            if row is None:
+                cursor = conn.execute(
+                    "INSERT INTO media(path, kind, size, mtime, duration, width, "
+                    "height, codec, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        path,
+                        kind.value,
+                        size,
+                        mtime,
+                        duration,
+                        width,
+                        height,
+                        codec,
+                        MediaStatus.PENDING.value,
+                        now,
+                        now,
+                    ),
+                )
+                media_id = int(cursor.lastrowid)
+                created = True
+            else:
+                conn.execute(
+                    "UPDATE media SET kind = ?, size = ?, mtime = ?, duration = ?, "
+                    "width = ?, height = ?, codec = ?, updated_at = ? WHERE id = ?",
+                    (
+                        kind.value,
+                        size,
+                        mtime,
+                        duration,
+                        width,
+                        height,
+                        codec,
+                        now,
+                        row["id"],
+                    ),
+                )
+                media_id = int(row["id"])
+                created = False
+        item = self.get_media(media_id)
+        assert item is not None
+        return item, created
+
+    def get_media(self, media_id: int) -> MediaItem | None:
+        row = self._query_one(
+            "SELECT m.*, "
+            "(SELECT COUNT(*) FROM scenes s WHERE s.media_id = m.id) AS scene_count, "
+            "(SELECT COUNT(*) FROM scenes s JOIN captions c ON c.scene_id = s.id "
+            " WHERE s.media_id = m.id) AS caption_count "
+            "FROM media m WHERE m.id = ?",
+            (media_id,),
+        )
+        return _row_to_media(row) if row else None
+
+    def get_media_by_path(self, path: str) -> MediaItem | None:
+        row = self._query_one("SELECT * FROM media WHERE path = ?", (path,))
+        return _row_to_media(row) if row else None
+
+    def list_media(
+        self,
+        *,
+        status: MediaStatus | None = None,
+        kind: MediaKind | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        ids: list[int] | None = None,
+    ) -> list[MediaItem]:
+        sql = (
+            "SELECT m.*, "
+            "(SELECT COUNT(*) FROM scenes s WHERE s.media_id = m.id) AS scene_count, "
+            "(SELECT COUNT(*) FROM scenes s JOIN captions c ON c.scene_id = s.id "
+            " WHERE s.media_id = m.id) AS caption_count "
+            "FROM media m"
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("m.status = ?")
+            params.append(status.value)
+        if kind is not None:
+            clauses.append("m.kind = ?")
+            params.append(kind.value)
+        if query:
+            clauses.append("m.path LIKE ?")
+            params.append(f"%{query}%")
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            clauses.append(f"m.id IN ({placeholders})")
+            params.extend(ids)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY m.id LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+        return [_row_to_media(row) for row in self._query(sql, params)]
+
+    def set_media_status(
+        self, media_id: int, status: MediaStatus, error: str | None = None
+    ) -> None:
+        self._execute(
+            "UPDATE media SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+            (status.value, error, _now(), media_id),
+        )
+
+    def update_media_probe(
+        self,
+        media_id: int,
+        *,
+        kind: MediaKind | None = None,
+        duration: float | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        codec: str | None = None,
+    ) -> None:
+        updates: list[tuple[str, Any]] = []
+        if kind is not None:
+            updates.append(("kind", kind.value))
+        if duration is not None:
+            updates.append(("duration", duration))
+        if width is not None:
+            updates.append(("width", width))
+        if height is not None:
+            updates.append(("height", height))
+        if codec is not None:
+            updates.append(("codec", codec))
+        if not updates:
+            return
+        assignments = ", ".join(f"{key} = ?" for key, _ in updates)
+        params: list[Any] = [value for _, value in updates]
+        params.extend([_now(), media_id])
+        self._execute(f"UPDATE media SET {assignments}, updated_at = ? WHERE id = ?", params)
+
+    def delete_media(self, media_id: int) -> bool:
+        cursor = self._execute("DELETE FROM media WHERE id = ?", (media_id,))
+        return cursor.rowcount > 0
+
+    def count_media(self, status: MediaStatus | None = None) -> int:
+        if status is None:
+            row = self._query_one("SELECT COUNT(*) AS n FROM media")
+        else:
+            row = self._query_one(
+                "SELECT COUNT(*) AS n FROM media WHERE status = ?", (status.value,)
+            )
+        return int(row["n"]) if row else 0
+
+    # -- scenes ------------------------------------------------------------
+    def replace_scenes(self, media_id: int, spans: Iterable[tuple[float, float]]) -> list[Scene]:
+        spans = list(spans)
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM scenes WHERE media_id = ?", (media_id,))
+            for idx, (start, end) in enumerate(spans):
+                conn.execute(
+                    "INSERT INTO scenes(media_id, idx, start, end) VALUES (?, ?, ?, ?)",
+                    (media_id, idx, start, end),
+                )
+        return self.list_scenes(media_id)
+
+    def list_scenes(self, media_id: int) -> list[Scene]:
+        rows = self._query("SELECT * FROM scenes WHERE media_id = ? ORDER BY idx", (media_id,))
+        return [_row_to_scene(row) for row in rows]
+
+    def get_scene(self, scene_id: int) -> Scene | None:
+        row = self._query_one("SELECT * FROM scenes WHERE id = ?", (scene_id,))
+        return _row_to_scene(row) if row else None
+
+    def update_scene(
+        self,
+        scene_id: int,
+        *,
+        keyframe: str | None = None,
+        status: SceneStatus | None = None,
+        error: str | None = None,
+    ) -> None:
+        assignments: list[str] = []
+        params: list[Any] = []
+        if keyframe is not None:
+            assignments.append("keyframe = ?")
+            params.append(keyframe)
+        if status is not None:
+            assignments.append("status = ?")
+            params.append(status.value)
+        if error is not None:
+            assignments.append("error = ?")
+            params.append(error)
+        if not assignments:
+            return
+        params.append(scene_id)
+        self._execute(f"UPDATE scenes SET {', '.join(assignments)} WHERE id = ?", params)
+
+    def count_scenes(self, media_id: int | None = None) -> int:
+        if media_id is None:
+            row = self._query_one("SELECT COUNT(*) AS n FROM scenes")
+        else:
+            row = self._query_one(
+                "SELECT COUNT(*) AS n FROM scenes WHERE media_id = ?", (media_id,)
+            )
+        return int(row["n"]) if row else 0
+
+    # -- captions ----------------------------------------------------------
+    def upsert_caption(
+        self,
+        scene_id: int,
+        *,
+        step_id: str,
+        step_name: str | None,
+        step_hash: str,
+        method: str,
+        prompt: str,
+        model: str | None,
+        text: str,
+        usage: dict[str, Any] | None = None,
+        latency_ms: int | None = None,
+    ) -> Caption:
+        self._execute(
+            "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
+            "prompt, model, text, usage, latency_ms, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(scene_id, step_id, step_hash) DO UPDATE SET "
+            "text = excluded.text, model = excluded.model, usage = excluded.usage, "
+            "latency_ms = excluded.latency_ms, created_at = excluded.created_at",
+            (
+                scene_id,
+                step_id,
+                step_name,
+                step_hash,
+                method,
+                prompt,
+                model,
+                text,
+                json.dumps(usage) if usage else None,
+                latency_ms,
+                _now(),
+            ),
+        )
+        row = self._query_one(
+            "SELECT * FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash = ?",
+            (scene_id, step_id, step_hash),
+        )
+        assert row is not None
+        return _row_to_caption(row)
+
+    def get_captions(self, scene_id: int) -> list[Caption]:
+        rows = self._query("SELECT * FROM captions WHERE scene_id = ? ORDER BY id", (scene_id,))
+        return [_row_to_caption(row) for row in rows]
+
+    def get_caption(self, scene_id: int, step_id: str, step_hash: str) -> Caption | None:
+        row = self._query_one(
+            "SELECT * FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash = ?",
+            (scene_id, step_id, step_hash),
+        )
+        return _row_to_caption(row) if row else None
+
+    def count_captions(self, media_id: int | None = None) -> int:
+        if media_id is None:
+            row = self._query_one("SELECT COUNT(*) AS n FROM captions")
+        else:
+            row = self._query_one(
+                "SELECT COUNT(*) AS n FROM captions c JOIN scenes s ON s.id = c.scene_id "
+                "WHERE s.media_id = ?",
+                (media_id,),
+            )
+        return int(row["n"]) if row else 0
+
+    # -- detail ------------------------------------------------------------
+    def get_media_detail(self, media_id: int) -> MediaDetail | None:
+        item = self.get_media(media_id)
+        if item is None:
+            return None
+        scenes = [
+            SceneDetail(
+                **_row_to_scene(row).model_dump(),
+                captions=self.get_captions(row["id"]),
+                tags=self.get_scene_tags(row["id"]),
+            )
+            for row in self._query(
+                "SELECT * FROM scenes WHERE media_id = ? ORDER BY idx", (media_id,)
+            )
+        ]
+        return MediaDetail(**item.model_dump(), scenes=scenes)
+
+    # -- jobs --------------------------------------------------------------
+    def create_job(self, kind: JobKind, params: dict[str, Any]) -> Job:
+        cursor = self._execute(
+            "INSERT INTO jobs(kind, params, status, created_at) VALUES (?, ?, ?, ?)",
+            (kind.value, json.dumps(params), JobStatus.QUEUED.value, _now()),
+        )
+        job = self.get_job(int(cursor.lastrowid))
+        assert job is not None
+        return job
+
+    def get_job(self, job_id: int) -> Job | None:
+        row = self._query_one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        return _row_to_job(row) if row else None
+
+    def list_jobs(self, limit: int = 50, status: JobStatus | None = None) -> list[Job]:
+        if status is None:
+            rows = self._query("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
+        else:
+            rows = self._query(
+                "SELECT * FROM jobs WHERE status = ? ORDER BY id DESC LIMIT ?",
+                (status.value, limit),
+            )
+        return [_row_to_job(row) for row in rows]
+
+    def update_job(
+        self,
+        job_id: int,
+        *,
+        status: JobStatus | None = None,
+        total: int | None = None,
+        done: int | None = None,
+        failed: int | None = None,
+        error: str | None = None,
+        cancel_requested: bool | None = None,
+        started: bool = False,
+        finished: bool = False,
+    ) -> Job | None:
+        assignments: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            assignments.append("status = ?")
+            params.append(status.value)
+        if total is not None:
+            assignments.append("total = ?")
+            params.append(total)
+        if done is not None:
+            assignments.append("done = ?")
+            params.append(done)
+        if failed is not None:
+            assignments.append("failed = ?")
+            params.append(failed)
+        if error is not None:
+            assignments.append("error = ?")
+            params.append(error)
+        if cancel_requested is not None:
+            assignments.append("cancel_requested = ?")
+            params.append(int(cancel_requested))
+        if started:
+            assignments.append("started_at = ?")
+            params.append(_now())
+        if finished:
+            assignments.append("finished_at = ?")
+            params.append(_now())
+        if assignments:
+            params.append(job_id)
+            self._execute(f"UPDATE jobs SET {', '.join(assignments)} WHERE id = ?", params)
+        return self.get_job(job_id)
+
+    def increment_job(self, job_id: int, *, done: int = 0, failed: int = 0) -> None:
+        self._execute(
+            "UPDATE jobs SET done = done + ?, failed = failed + ? WHERE id = ?",
+            (done, failed, job_id),
+        )
+
+    def request_cancel(self, job_id: int) -> bool:
+        cursor = self._execute(
+            "UPDATE jobs SET cancel_requested = 1 WHERE id = ? AND status IN (?, ?)",
+            (job_id, JobStatus.QUEUED.value, JobStatus.RUNNING.value),
+        )
+        return cursor.rowcount > 0
+
+    def is_cancel_requested(self, job_id: int) -> bool:
+        row = self._query_one("SELECT cancel_requested FROM jobs WHERE id = ?", (job_id,))
+        return bool(row and row["cancel_requested"])
+
+    def recover_interrupted_jobs(self) -> list[Job]:
+        """Mark jobs left running by a previous process as failed."""
+
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status IN (?, ?)",
+                (JobStatus.RUNNING.value, JobStatus.QUEUED.value),
+            ).fetchall()
+            conn.execute(
+                "UPDATE jobs SET status = ?, error = COALESCE(error, ?), "
+                "finished_at = ? WHERE status IN (?, ?)",
+                (
+                    JobStatus.FAILED.value,
+                    "interrupted by server restart",
+                    _now(),
+                    JobStatus.RUNNING.value,
+                    JobStatus.QUEUED.value,
+                ),
+            )
+        return [_row_to_job(row) for row in rows]
+
+    def iter_media_ids(
+        self,
+        *,
+        status: MediaStatus | None = None,
+        batch_size: int = 1000,
+    ) -> Iterator[int]:
+        """Stream media ids in batches so huge datasets never load at once."""
+
+        last_id = 0
+        while True:
+            if status is None:
+                rows = self._query(
+                    "SELECT id FROM media WHERE id > ? ORDER BY id LIMIT ?",
+                    (last_id, batch_size),
+                )
+            else:
+                rows = self._query(
+                    "SELECT id FROM media WHERE id > ? AND status = ? ORDER BY id LIMIT ?",
+                    (last_id, status.value, batch_size),
+                )
+            if not rows:
+                return
+            for row in rows:
+                last_id = int(row["id"])
+                yield last_id
+            if len(rows) < batch_size:
+                return
+
+    # -- stats -------------------------------------------------------------
+    def stats(self) -> Stats:
+        def scalar(sql: str) -> int:
+            row = self._query_one(sql)
+            return int(row["n"]) if row else 0
+
+        return Stats(
+            media=scalar("SELECT COUNT(*) AS n FROM media"),
+            media_done=scalar("SELECT COUNT(*) AS n FROM media WHERE status = 'done'"),
+            media_error=scalar("SELECT COUNT(*) AS n FROM media WHERE status = 'error'"),
+            scenes=scalar("SELECT COUNT(*) AS n FROM scenes"),
+            captions=scalar("SELECT COUNT(*) AS n FROM captions"),
+            tags=scalar("SELECT COUNT(*) AS n FROM tags"),
+            scene_tags=scalar("SELECT COUNT(*) AS n FROM scene_tags"),
+        )
+
+    # -- export ------------------------------------------------------------
+    def iter_export_rows(self, media_ids: list[int] | None = None) -> Iterator[dict[str, Any]]:
+        """Yield export dictionaries, one per media item, streaming."""
+
+        sql = "SELECT * FROM media"
+        params: list[Any] = []
+        if media_ids:
+            placeholders = ",".join("?" for _ in media_ids)
+            sql += f" WHERE id IN ({placeholders})"
+            params.extend(media_ids)
+        sql += " ORDER BY id"
+        for media_row in self._cursor(sql, params):
+            media_id = int(media_row["id"])
+            scenes: list[dict[str, Any]] = []
+            for scene_row in self._query(
+                "SELECT * FROM scenes WHERE media_id = ? ORDER BY idx", (media_id,)
+            ):
+                scene_id = int(scene_row["id"])
+                captions = [
+                    {
+                        "step_id": row["step_id"],
+                        "method": row["method"],
+                        "text": row["text"],
+                        "model": row["model"],
+                    }
+                    for row in self._query(
+                        "SELECT * FROM captions WHERE scene_id = ? ORDER BY id",
+                        (scene_id,),
+                    )
+                ]
+                tags = [
+                    row["name"]
+                    for row in self._query(
+                        "SELECT t.name FROM scene_tags st JOIN tags t ON t.id = st.tag_id "
+                        "WHERE st.scene_id = ? ORDER BY t.name",
+                        (scene_id,),
+                    )
+                ]
+                scenes.append(
+                    {
+                        "index": scene_row["idx"],
+                        "start": scene_row["start"],
+                        "end": scene_row["end"],
+                        "duration": round(scene_row["end"] - scene_row["start"], 3),
+                        "captions": captions,
+                        "tags": tags,
+                    }
+                )
+            yield {
+                "media_id": media_id,
+                "path": media_row["path"],
+                "kind": media_row["kind"],
+                "duration": media_row["duration"],
+                "width": media_row["width"],
+                "height": media_row["height"],
+                "scenes": scenes,
+            }
+
+
+def open_database(path: str | Path) -> Database:
+    return Database(path)

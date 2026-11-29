@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from oznach.db import Database
+from oznach.llamacpp import ChatResult
+from oznach.runner import (
+    PipelineError,
+    PipelineRunner,
+    RunOptions,
+    _extract_json,
+    parse_tags,
+    render_prompt,
+)
+from oznach.schemas import (
+    ImageCaptionStep,
+    MediaKind,
+    MediaStatus,
+    Pipeline,
+    SceneDetection,
+    TagStep,
+    VideoCaptionStep,
+)
+from tests.conftest import FakeClient, requires_ffmpeg
+
+
+# ------------------------------------------------------------------ helpers
+def test_render_prompt_known_placeholders():
+    text = render_prompt(
+        "Path {media_path} scene {scene_index} of {scene_duration}s",
+        {"media_path": "/x.mp4", "scene_index": 2, "scene_duration": 1.5},
+    )
+    assert text == "Path /x.mp4 scene 2 of 1.5s"
+
+
+def test_render_prompt_leaves_unknown_braces():
+    text = render_prompt('Return {"tags": []} for {captions}', {"captions": "a"})
+    assert text == 'Return {"tags": []} for a'
+
+
+def test_render_prompt_joins_lists():
+    assert render_prompt("{tag_list}", {"tag_list": ["a", "b"]}) == "a\nb"
+
+
+def test_extract_json_plain():
+    assert _extract_json('{"a": 1}') == {"a": 1}
+
+
+def test_extract_json_fenced():
+    assert _extract_json('```json\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_extract_json_with_prose():
+    assert _extract_json('Sure! {"tags": ["x"]} hope that helps') == {"tags": ["x"]}
+
+
+def test_extract_json_array():
+    assert _extract_json("here: [1, 2]") == [1, 2]
+
+
+def test_extract_json_invalid():
+    with pytest.raises(PipelineError):
+        _extract_json("not json at all")
+
+
+def test_parse_tags_strings():
+    pairs = parse_tags(
+        '{"tags": ["Red Hair", "night"]}',
+        allowed={"red_hair", "night"},
+        allow_new=False,
+        min_confidence=0.0,
+        limit=10,
+    )
+    assert pairs == [("red_hair", None), ("night", None)]
+
+
+def test_parse_tags_objects_and_confidence():
+    payload = json.dumps(
+        {
+            "tags": [
+                {"tag": "night", "confidence": 0.9},
+                {"tag": "day", "confidence": 0.1},
+                {"name": "bed"},
+            ]
+        }
+    )
+    pairs = parse_tags(
+        payload,
+        allowed={"night", "day", "bed"},
+        allow_new=False,
+        min_confidence=0.5,
+        limit=10,
+    )
+    assert pairs == [("night", 0.9), ("bed", None)]
+
+
+def test_parse_tags_filters_unknown():
+    pairs = parse_tags(
+        '["night", "unknown"]',
+        allowed={"night"},
+        allow_new=False,
+        min_confidence=0.0,
+        limit=10,
+    )
+    assert pairs == [("night", None)]
+
+
+def test_parse_tags_allows_new():
+    pairs = parse_tags(
+        '["brand_new"]',
+        allowed={"night"},
+        allow_new=True,
+        min_confidence=0.0,
+        limit=10,
+    )
+    assert pairs == [("brand_new", None)]
+
+
+def test_parse_tags_respects_limit():
+    pairs = parse_tags(
+        '["a", "b", "c"]',
+        allowed=None,
+        allow_new=True,
+        min_confidence=0.0,
+        limit=2,
+    )
+    assert len(pairs) == 2
+
+
+def test_parse_tags_rejects_bad_shape():
+    with pytest.raises(PipelineError):
+        parse_tags(
+            '{"nope": 1}',
+            allowed=None,
+            allow_new=True,
+            min_confidence=0.0,
+            limit=10,
+        )
+
+
+# ------------------------------------------------------------------- ingest
+def test_collect_paths(tmp_path: Path):
+    settings = _settings(tmp_path)
+    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
+    (tmp_path / "a.jpg").write_bytes(b"x")
+    (tmp_path / "b.mp4").write_bytes(b"x")
+    (tmp_path / "note.txt").write_bytes(b"x")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "c.png").write_bytes(b"x")
+
+    flat = runner.collect_paths([tmp_path])
+    assert {path.name for path in flat} == {"a.jpg", "b.mp4"}
+
+    recursive = runner.collect_paths([tmp_path], recursive=True)
+    assert {path.name for path in recursive} == {"a.jpg", "b.mp4", "c.png"}
+
+    with pytest.raises(PipelineError):
+        runner.collect_paths([tmp_path / "missing"])
+
+
+def test_collect_paths_extension_filter(tmp_path: Path):
+    settings = _settings(tmp_path)
+    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
+    (tmp_path / "a.jpg").write_bytes(b"x")
+    (tmp_path / "b.mp4").write_bytes(b"x")
+    found = runner.collect_paths([tmp_path], extensions=["mp4"])
+    assert [path.name for path in found] == ["b.mp4"]
+
+
+def test_collect_paths_rejects_unsupported(tmp_path: Path):
+    settings = _settings(tmp_path)
+    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
+    bad = tmp_path / "note.txt"
+    bad.write_bytes(b"x")
+    with pytest.raises(PipelineError):
+        runner.collect_paths([bad])
+
+
+# ------------------------------------------------------------------- runner
+def _settings(tmp_path: Path):
+    from tests.conftest import make_settings
+
+    settings = make_settings(tmp_path)
+    settings.ensure_dirs()
+    return settings
+
+
+def _db(settings):
+    return Database(settings.resolved_db_path)
+
+
+@requires_ffmpeg
+async def test_prepare_and_run_image(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient()
+    runner = PipelineRunner(db, settings, client=client)
+    pipeline = Pipeline(steps=[ImageCaptionStep(id="describe", prompt="Describe {media_name}")])
+    db.set_pipeline(pipeline)
+    item = runner.ingest([image_file])[0]
+    assert item.kind is MediaKind.IMAGE
+
+    prepared = runner.prepare_media(item.id)
+    assert prepared.scene_count == 1
+    scene = db.list_scenes(item.id)[0]
+    assert scene.keyframe == str(image_file.resolve())
+
+    stats = await runner.run_media(item.id)
+    assert stats.failed == 0
+    captions = db.get_captions(scene.id)
+    assert len(captions) == 1
+    assert captions[0].text == "a detailed caption"
+    assert client.calls[0]["messages"][-1]["content"][-1]["text"].startswith("Describe ")
+    assert db.get_media(item.id).status is MediaStatus.DONE
+    db.close()
+
+
+@requires_ffmpeg
+async def test_second_run_uses_cache(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient()
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    first_calls = len(client.calls)
+    await runner.run_media(item.id)
+    assert len(client.calls) == first_calls
+    await runner.run_media(item.id, options=RunOptions(force=True))
+    assert len(client.calls) == first_calls + 1
+    db.close()
+
+
+@requires_ffmpeg
+async def test_run_only_selected_steps(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient()
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            steps=[
+                ImageCaptionStep(id="a", prompt="a"),
+                ImageCaptionStep(id="b", prompt="b"),
+            ]
+        )
+    )
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id, options=RunOptions(step_ids=["b"]))
+    scene = db.list_scenes(item.id)[0]
+    assert [caption.step_id for caption in db.get_captions(scene.id)] == ["b"]
+    db.close()
+
+
+@requires_ffmpeg
+async def test_tag_step(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    db.upsert_tags([], replace=True)
+    from oznach.schemas import TagUpsert
+
+    db.upsert_tags([TagUpsert(name="night"), TagUpsert(name="bed")])
+    client = FakeClient(responses=[ChatResult(text='{"tags": ["night", "bed", "unknown"]}')])
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            steps=[
+                TagStep(
+                    id="tags",
+                    prompt="Allowed: {tag_list}",
+                    include_previous_captions=True,
+                )
+            ]
+        )
+    )
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    scene = db.list_scenes(item.id)[0]
+    tags = [tag.tag.name for tag in db.get_scene_tags(scene.id)]
+    assert tags == ["bed", "night"]
+    prompt = client.calls[0]["messages"][-1]["content"]
+    assert "- night" in prompt
+    assert client.calls[0]["json_schema"]["type"] == "object"
+    db.close()
+
+
+@requires_ffmpeg
+async def test_video_step_extracts_frames(tmp_path: Path, video_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient()
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            steps=[
+                VideoCaptionStep(id="video", prompt="describe", max_frames=3, max_clip_seconds=1.0)
+            ],
+            scene_detection=SceneDetection(enabled=False),
+        )
+    )
+    item = runner.ingest([video_file])[0]
+    assert item.kind is MediaKind.VIDEO
+    await runner.run_media(item.id)
+    scene = db.list_scenes(item.id)[0]
+    captions = db.get_captions(scene.id)
+    assert len(captions) == 1
+    images = [
+        part for part in client.calls[0]["messages"][-1]["content"] if part["type"] == "image_url"
+    ]
+    assert len(images) == 3
+    db.close()
+
+
+@requires_ffmpeg
+async def test_failed_step_marks_scene_error(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient(responses=[ChatResult(text="")])
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    item = runner.ingest([image_file])[0]
+    stats = await runner.run_media(item.id)
+    assert stats.failed == 1
+    scene = db.list_scenes(item.id)[0]
+    assert scene.status.value == "error"
+    assert db.get_media(item.id).status is MediaStatus.ERROR
+    db.close()
+
+
+@requires_ffmpeg
+async def test_cancel_stops_run(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient()
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    item = runner.ingest([image_file])[0]
+    runner.cancel()
+    stats = await runner.run_media(item.id)
+    assert stats.captions == 0
+    db.close()
+
+
+@requires_ffmpeg
+async def test_run_over_all_media(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    runner = PipelineRunner(db, settings, client=FakeClient())
+    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    runner.ingest([image_file])
+    stats = await runner.run()
+    assert stats.media == 1
+    assert stats.captions == 1
+    db.close()

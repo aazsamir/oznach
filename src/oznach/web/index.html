@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>oznach</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◉</span>
+      <h1>oznach</h1>
+      <span class="tagline">local AI captioning</span>
+    </div>
+    <nav>
+      <button data-view="dashboard" class="active">Dashboard</button>
+      <button data-view="pipeline">Pipeline</button>
+      <button data-view="tags">Tags</button>
+      <button data-view="jobs">Jobs</button>
+      <button data-view="export">Export</button>
+    </nav>
+    <div class="status" id="conn-status">connecting…</div>
+  </header>
+
+  <main>
+    <!-- DASHBOARD -->
+    <section id="view-dashboard" class="view active">
+      <div class="cards" id="stat-cards"></div>
+
+      <div class="panel">
+        <h2>Ingest media</h2>
+        <p class="hint">Add paths to files or folders that already exist on this machine. Nothing is uploaded.</p>
+        <form id="ingest-form" class="row">
+          <input id="ingest-path" type="text" placeholder="/path/to/media or folder" required />
+          <label class="check"><input id="ingest-recursive" type="checkbox" /> recursive</label>
+          <button type="submit">Ingest</button>
+        </form>
+        <div class="row">
+          <input id="ingest-ext" type="text" placeholder="optional extensions, e.g. mp4,jpg" />
+        </div>
+        <div id="ingest-output" class="output"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Media</h2>
+          <div class="row">
+            <input id="media-filter" type="search" placeholder="filter by path" />
+            <select id="media-status">
+              <option value="">any status</option>
+              <option value="pending">pending</option>
+              <option value="ready">ready</option>
+              <option value="running">running</option>
+              <option value="done">done</option>
+              <option value="error">error</option>
+            </select>
+            <button id="media-refresh">Refresh</button>
+          </div>
+        </div>
+        <div id="media-list" class="media-list"></div>
+      </div>
+    </section>
+
+    <!-- PIPELINE -->
+    <section id="view-pipeline" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Pipeline</h2>
+          <div class="row">
+            <button id="pipeline-reload">Reload</button>
+            <button id="pipeline-reset">Reset to defaults</button>
+            <button id="pipeline-save" class="primary">Save</button>
+          </div>
+        </div>
+        <p class="hint">
+          Edit the JSON below. Steps run in order for every scene. Available placeholders in prompts:
+          <code>{captions}</code>, <code>{tag_list}</code>, <code>{max_tags}</code>,
+          <code>{media_path}</code>, <code>{scene_index}</code>, <code>{scene_start}</code>,
+          <code>{scene_end}</code>, <code>{scene_duration}</code>.
+        </p>
+        <textarea id="pipeline-json" spellcheck="false"></textarea>
+        <div id="pipeline-output" class="output"></div>
+      </div>
+    </section>
+
+    <!-- TAGS -->
+    <section id="view-tags" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Tag vocabulary</h2>
+          <div class="row">
+            <input id="tag-filter" type="search" placeholder="filter tags" />
+            <button id="tag-refresh">Refresh</button>
+            <button id="tag-export">Export</button>
+            <button id="tag-import">Import</button>
+          </div>
+        </div>
+        <form id="tag-form" class="row">
+          <input id="tag-name" type="text" placeholder="tag_name" required />
+          <input id="tag-category" type="text" placeholder="category" />
+          <input id="tag-description" type="text" placeholder="description" />
+          <button type="submit">Add tag</button>
+        </form>
+        <input id="tag-file" type="file" accept="application/json" hidden />
+        <div id="tag-list" class="tag-list"></div>
+      </div>
+    </section>
+
+    <!-- JOBS -->
+    <section id="view-jobs" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Jobs</h2>
+          <div class="row">
+            <button id="job-refresh">Refresh</button>
+            <button id="job-run" class="primary">Run pipeline</button>
+          </div>
+        </div>
+        <div class="row">
+          <label class="check"><input id="job-force" type="checkbox" /> force</label>
+          <input id="job-limit" type="number" min="1" placeholder="limit" />
+        </div>
+        <div id="job-list" class="job-list"></div>
+      </div>
+    </section>
+
+    <!-- EXPORT -->
+    <section id="view-export" class="view">
+      <div class="panel">
+        <h2>Export</h2>
+        <p class="hint">Download captions and tags as JSONL (one media item per line) or as a single JSON array.</p>
+        <div class="row">
+          <a class="button" href="/api/export?format=jsonl" download>Download JSONL</a>
+          <a class="button" href="/api/export?format=json" download>Download JSON</a>
+        </div>
+        <pre id="export-preview" class="output"></pre>
+        <div class="row">
+          <button id="export-preview-btn">Preview first 3 items</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- MEDIA DETAIL -->
+    <section id="view-media" class="view">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 id="media-title">Media</h2>
+          <div class="row">
+            <button id="media-back">Back</button>
+            <button id="media-prepare">Re-detect scenes</button>
+          </div>
+        </div>
+        <div id="media-detail"></div>
+      </div>
+    </section>
+  </main>
+
+  <template id="tpl-scene">
+    <article class="scene">
+      <div class="scene-head">
+        <img class="scene-thumb" alt="keyframe" />
+        <div class="scene-meta">
+          <strong class="scene-title"></strong>
+          <span class="scene-time"></span>
+          <div class="scene-tags"></div>
+        </div>
+        <div class="scene-actions">
+          <button class="recaption">Re-caption</button>
+        </div>
+      </div>
+      <div class="scene-captions"></div>
+    </article>
+  </template>
+
+  <script src="/app.js"></script>
+</body>
+</html>

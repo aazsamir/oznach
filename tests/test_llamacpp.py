@@ -223,3 +223,21 @@ async def test_client_lifecycle():
     assert client._client is not None
     await client.__aexit__()
     assert client._client is None
+
+
+async def test_chat_sends_extra_body():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    client = _client(handler)
+    try:
+        await client.chat(
+            [{"role": "user", "content": "x"}],
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+    finally:
+        await client.close()
+    assert captured["body"]["chat_template_kwargs"] == {"enable_thinking": False}

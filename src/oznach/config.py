@@ -60,6 +60,9 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8731
     keep_artifacts: bool = True
+    # Send chat_template_kwargs={"enable_thinking": false} to the server.
+    # llama.cpp ignores it for models whose template has no such flag.
+    disable_thinking: bool = True
     max_side: int = 1280
     jpeg_quality: int = 3
     # Directory where the web UI assets live; defaults to the packaged assets.
@@ -138,7 +141,7 @@ class Settings:
                 data[key] = [p for p in env_value.split(os.pathsep) if p]
             elif key in ("cache_dir", "db_path", "data_dir", "web_dir"):
                 data[key] = env_value
-            elif key in ("keep_artifacts",):
+            elif key in ("keep_artifacts", "disable_thinking"):
                 data[key] = env_value.lower() in {"1", "true", "yes", "on"}
             elif key in ("concurrency", "port", "max_side", "jpeg_quality", "max_retries"):
                 data[key] = int(env_value)

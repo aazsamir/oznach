@@ -277,14 +277,22 @@ function renderSceneCaptions(box, scene) {
   box.replaceChildren(
     ...(scene.captions || [])
       .filter((caption) => caption.method !== "tags")
-      .map((caption) =>
-        el(
-          "div",
-          { class: "caption" },
-          el("div", { class: "step" }, caption.step_name || caption.step_id),
-          el("div", { class: "text" }, caption.text)
-        )
-      )
+      .map((caption) => {
+        const step = el("div", { class: "step" }, caption.step_name || caption.step_id);
+        if (caption.finish_reason === "length") {
+          step.append(
+            el(
+              "span",
+              {
+                class: "caption-warning",
+                title: "the model hit its token/context limit — raise max_tokens or reduce max_frames",
+              },
+              "truncated"
+            )
+          );
+        }
+        return el("div", { class: "caption" }, step, el("div", { class: "text" }, caption.text));
+      })
   );
 }
 
@@ -412,7 +420,7 @@ function stepDefaults(type) {
       name: "Video action",
       prompt: "These frames are samples from a single video scene, in chronological order. Describe what happens in the scene: the action, how the people move, and how the scene changes from the first frame to the last.",
       max_clip_seconds: 12,
-      max_frames: 8,
+      max_frames: 4,
       max_side: null,
     };
   }
@@ -546,7 +554,7 @@ function typeFields(step) {
           class: "f-max-frames",
           min: "1",
           max: "64",
-          value: step.max_frames ?? 8,
+          value: step.max_frames ?? 4,
         })
       ),
       labelled(
@@ -723,7 +731,7 @@ function onStepInput(event) {
   else if (classes.contains("f-frame-position")) step.frame_position = Math.min(1, Math.max(0, numberOr(target.value, 0.5)));
   else if (classes.contains("f-max-side")) step.max_side = nullableNumber(target.value);
   else if (classes.contains("f-max-clip")) step.max_clip_seconds = Math.max(0.1, numberOr(target.value, 12));
-  else if (classes.contains("f-max-frames")) step.max_frames = Math.max(1, Math.min(64, numberOr(target.value, 8)));
+  else if (classes.contains("f-max-frames")) step.max_frames = Math.max(1, Math.min(64, numberOr(target.value, 4)));
   else if (classes.contains("f-max-tags")) step.max_tags = Math.max(1, Math.min(200, numberOr(target.value, 20)));
   else if (classes.contains("f-min-confidence")) step.min_confidence = Math.min(1, Math.max(0, numberOr(target.value, 0)));
   else if (classes.contains("f-allow-new")) step.allow_new_tags = target.checked;

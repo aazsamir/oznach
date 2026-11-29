@@ -357,3 +357,116 @@ async def test_run_over_all_media(tmp_path: Path, image_file: Path):
     assert stats.media == 1
     assert stats.captions == 1
     db.close()
+
+
+# ------------------------------------------------------ truncation handling
+def test_extra_body_disables_thinking(tmp_path: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    runner = PipelineRunner(db, settings, client=FakeClient())
+    step = ImageCaptionStep(id="a", prompt="x")
+    assert runner._extra_body(step) == {"chat_template_kwargs": {"enable_thinking": False}}
+    db.close()
+
+
+def test_extra_body_step_override(tmp_path: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    runner = PipelineRunner(db, settings, client=FakeClient())
+    step = ImageCaptionStep(
+        id="a",
+        prompt="x",
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": True, "foo": "bar"},
+            "custom": 1,
+        },
+    )
+    assert runner._extra_body(step) == {
+        "chat_template_kwargs": {"enable_thinking": True, "foo": "bar"},
+        "custom": 1,
+    }
+    db.close()
+
+
+@requires_ffmpeg
+async def test_truncated_image_caption_retries_with_more_tokens(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient(
+        responses=[
+            ChatResult(text="cut", finish_reason="length"),
+            ChatResult(text="complete", finish_reason="stop"),
+        ]
+    )
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x", max_tokens=100)]))
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    assert len(client.calls) == 2
+    assert client.calls[0]["max_tokens"] == 100
+    assert client.calls[1]["max_tokens"] == 200
+    caption = db.get_captions(db.list_scenes(item.id)[0].id)[0]
+    assert caption.text == "complete"
+    assert caption.finish_reason == "stop"
+    db.close()
+
+
+@requires_ffmpeg
+async def test_truncated_video_caption_retries_with_fewer_frames(tmp_path: Path, video_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient(
+        responses=[
+            ChatResult(text="cut", finish_reason="length"),
+            ChatResult(text="complete", finish_reason="stop"),
+        ]
+    )
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            steps=[
+                VideoCaptionStep(
+                    id="video",
+                    prompt="x",
+                    max_frames=4,
+                    max_clip_seconds=1.0,
+                )
+            ],
+            scene_detection=SceneDetection(enabled=False),
+        )
+    )
+    item = runner.ingest([video_file])[0]
+    await runner.run_media(item.id)
+    assert len(client.calls) == 2
+    first = [p for p in client.calls[0]["messages"][-1]["content"] if p["type"] == "image_url"]
+    second = [p for p in client.calls[1]["messages"][-1]["content"] if p["type"] == "image_url"]
+    assert len(first) == 4
+    assert len(second) == 2
+    caption = db.get_captions(db.list_scenes(item.id)[0].id)[0]
+    assert caption.text == "complete"
+    db.close()
+
+
+@requires_ffmpeg
+async def test_truncated_tags_retry(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    db.upsert_tags([], replace=True)
+    from oznach.schemas import TagUpsert
+
+    db.upsert_tags([TagUpsert(name="night")])
+    client = FakeClient(
+        responses=[
+            ChatResult(text='{"tags": ["night"', finish_reason="length"),
+            ChatResult(text='{"tags": ["night"]}', finish_reason="stop"),
+        ]
+    )
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(Pipeline(steps=[TagStep(id="tags", prompt="x", max_tokens=50)]))
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    assert len(client.calls) == 2
+    assert client.calls[1]["max_tokens"] == 100
+    scene = db.list_scenes(item.id)[0]
+    assert [tag.tag.name for tag in db.get_scene_tags(scene.id)] == ["night"]
+    db.close()

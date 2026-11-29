@@ -83,6 +83,8 @@ class StepBase(BaseModel):
     json_schema: dict[str, Any] | None = None
     # Reuse the outputs of earlier steps as ``{captions}`` in the prompt.
     include_previous_captions: bool = False
+    # Extra request fields passed to llama.cpp (e.g. chat_template_kwargs).
+    extra_body: dict[str, Any] | None = None
 
     @field_validator("id")
     @classmethod
@@ -112,7 +114,7 @@ class VideoCaptionStep(StepBase):
 
     type: Literal["video"] = "video"
     max_clip_seconds: float = Field(default=12.0, gt=0.0, le=600.0)
-    max_frames: int = Field(default=8, ge=1, le=64)
+    max_frames: int = Field(default=4, ge=1, le=64)
     max_side: int | None = Field(default=None, ge=64, le=8192)
 
 
@@ -251,6 +253,7 @@ class Caption(BaseModel):
     model: str | None = None
     text: str
     usage: dict[str, Any] | None = None
+    finish_reason: str | None = None
     latency_ms: int | None = None
     created_at: datetime | None = None
 
@@ -321,6 +324,7 @@ class ExportCaption(BaseModel):
     method: str
     text: str
     model: str | None = None
+    finish_reason: str | None = None
 
 
 class ExportScene(BaseModel):

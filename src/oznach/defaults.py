@@ -14,6 +14,19 @@ from .schemas import (
     VideoCaptionStep,
 )
 
+# Many local models (Gemma 4, Qwen3, ...) emit their chain of thought as the
+# message content. That burns the token budget and leaves the answer cut off.
+# A system prompt plus llama.cpp's "thinking off" switch keeps output clean.
+CAPTION_SYSTEM_PROMPT = (
+    "You are a precise visual describer. Answer directly in plain prose. "
+    "Never include your reasoning, analysis, planning, or restate the "
+    "instructions. Do not use markdown headings."
+)
+TAG_SYSTEM_PROMPT = (
+    "You are a tagging assistant. Return only JSON that matches the requested "
+    "schema. Never explain, think out loud, or add commentary."
+)
+
 DEFAULT_TAG_VOCABULARY: list[tuple[str, str, str]] = [
     # (name, category, description)
     ("1girl", "subject", "one female character"),
@@ -126,11 +139,13 @@ def default_pipeline() -> Pipeline:
 
     return Pipeline(
         name="default",
-        version=1,
+        version=2,
         notes=(
             "Scene-level captioning for images and videos. Image steps run on "
             "one keyframe per scene; video steps sample frames across the "
-            "scene (capped by max_clip_seconds). Edit prompts freely."
+            "scene (capped by max_clip_seconds). Thinking/reasoning output is "
+            "disabled by default so captions are not truncated. Edit prompts "
+            "freely."
         ),
         scene_detection=SceneDetection(
             enabled=True,
@@ -147,8 +162,9 @@ def default_pipeline() -> Pipeline:
                     "doing, their clothing and appearance, the setting, and the "
                     "lighting. Be concrete and factual. Do not moralise."
                 ),
+                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=768,
                 frame_position=0.5,
             ),
             ImageCaptionStep(
@@ -159,8 +175,9 @@ def default_pipeline() -> Pipeline:
                     "its atmosphere: location, room type, furniture, time of "
                     "day, lighting and mood. Do not describe the people."
                 ),
+                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
-                max_tokens=256,
+                max_tokens=384,
                 frame_position=0.5,
             ),
             ImageCaptionStep(
@@ -172,8 +189,9 @@ def default_pipeline() -> Pipeline:
                     "clothing, expressions and poses. Do not invent details "
                     "that are not visible."
                 ),
+                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
-                max_tokens=384,
+                max_tokens=512,
                 frame_position=0.5,
             ),
             VideoCaptionStep(
@@ -185,10 +203,11 @@ def default_pipeline() -> Pipeline:
                     "the action, how the people move, and how the scene "
                     "changes from the first frame to the last. Be concrete."
                 ),
+                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=768,
                 max_clip_seconds=15.0,
-                max_frames=8,
+                max_frames=4,
             ),
             TagStep(
                 id="tags",
@@ -201,6 +220,7 @@ def default_pipeline() -> Pipeline:
                     "Scene captions:\n{captions}\n\n"
                     "Return JSON only, matching the given schema."
                 ),
+                system_prompt=TAG_SYSTEM_PROMPT,
                 temperature=0.0,
                 max_tokens=256,
                 max_tags=20,

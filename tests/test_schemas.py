@@ -107,3 +107,12 @@ def test_pipeline_roundtrip_json():
 def test_pipeline_rejects_unknown_fields():
     with pytest.raises(ValidationError):
         Pipeline.model_validate({"steps": [{"id": "a", "prompt": "x", "type": "image"}], "nope": 1})
+
+
+def test_extra_body_defaults_to_none():
+    step = ImageCaptionStep(id="a", prompt="x")
+    assert step.extra_body is None
+
+
+def test_video_step_default_frame_count():
+    assert VideoCaptionStep(id="v", prompt="x").max_frames == 4

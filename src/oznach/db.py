@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS captions (
     model TEXT,
     text TEXT NOT NULL,
     usage TEXT,
+    finish_reason TEXT,
     latency_ms INTEGER,
     created_at TEXT NOT NULL,
     UNIQUE(scene_id, step_id, step_hash)
@@ -190,6 +191,7 @@ def _row_to_caption(row: sqlite3.Row) -> Caption:
         model=row["model"],
         text=row["text"],
         usage=usage,
+        finish_reason=row["finish_reason"],
         latency_ms=row["latency_ms"],
         created_at=_parse_dt(row["created_at"]),
     )
@@ -298,6 +300,11 @@ class Database:
             )
         self.set_meta("captions_deduped", "1")
 
+    def _ensure_column(self, table: str, column: str, ddl: str) -> None:
+        columns = {row["name"] for row in self._query(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            self._execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA)
@@ -305,6 +312,7 @@ class Database:
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
+        self._ensure_column("captions", "finish_reason", "TEXT")
 
     # -- meta --------------------------------------------------------------
     def get_meta(self, key: str, default: str | None = None) -> str | None:
@@ -703,6 +711,7 @@ class Database:
         model: str | None,
         text: str,
         usage: dict[str, Any] | None = None,
+        finish_reason: str | None = None,
         latency_ms: int | None = None,
     ) -> Caption:
         with self.transaction() as conn:
@@ -715,10 +724,11 @@ class Database:
             )
             conn.execute(
                 "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
-                "prompt, model, text, usage, latency_ms, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "prompt, model, text, usage, finish_reason, latency_ms, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(scene_id, step_id, step_hash) DO UPDATE SET "
                 "text = excluded.text, model = excluded.model, usage = excluded.usage, "
+                "finish_reason = excluded.finish_reason, "
                 "latency_ms = excluded.latency_ms, created_at = excluded.created_at",
                 (
                     scene_id,
@@ -730,6 +740,7 @@ class Database:
                     model,
                     text,
                     json.dumps(usage) if usage else None,
+                    finish_reason,
                     latency_ms,
                     _now(),
                 ),
@@ -954,6 +965,7 @@ class Database:
                         "method": row["method"],
                         "text": row["text"],
                         "model": row["model"],
+                        "finish_reason": row["finish_reason"],
                     }
                     for row in self._query(
                         "SELECT * FROM captions WHERE scene_id = ? ORDER BY id",

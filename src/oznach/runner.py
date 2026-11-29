@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -35,6 +36,8 @@ from .schemas import (
     VideoCaptionStep,
     step_cache_key,
 )
+
+log = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -501,6 +504,26 @@ class PipelineRunner:
             return
         await self._run_caption_step(item, scene, step, model, key)
 
+    def _extra_body(self, step: CaptionStep) -> dict[str, Any] | None:
+        """Build the extra request fields for llama.cpp.
+
+        Thinking-capable models (Gemma 4, Qwen3, ...) otherwise spend the whole
+        ``max_tokens`` budget on their chain of thought and the caption is cut
+        off. llama.cpp ignores ``enable_thinking`` for templates that do not
+        support it, so it is safe to send by default.
+        """
+
+        extra: dict[str, Any] = {}
+        if self.settings.disable_thinking:
+            extra["chat_template_kwargs"] = {"enable_thinking": False}
+        if step.extra_body:
+            for key, value in step.extra_body.items():
+                if isinstance(value, dict) and isinstance(extra.get(key), dict):
+                    extra[key] = {**extra[key], **value}
+                else:
+                    extra[key] = value
+        return extra or None
+
     async def _run_caption_step(
         self,
         item: MediaItem,
@@ -509,29 +532,64 @@ class PipelineRunner:
         model: str,
         key: str,
     ) -> None:
-        if step.type == "image":
-            frame = await asyncio.to_thread(
-                self.frame_for_position, item, scene, step.frame_position, step.max_side
+        effective = step
+        attempt = 0
+        while True:
+            if effective.type == "image":
+                frame = await asyncio.to_thread(
+                    self.frame_for_position,
+                    item,
+                    scene,
+                    effective.frame_position,
+                    effective.max_side,
+                )
+                images = [frame]
+            else:
+                images = await asyncio.to_thread(self.frames_for_video, item, scene, effective)
+            prompt = render_prompt(
+                effective.prompt,
+                self._prompt_values(item, scene, effective, []),
             )
-            images = [frame]
-        else:
-            images = await asyncio.to_thread(self.frames_for_video, item, scene, step)
-        prompt = render_prompt(
-            step.prompt,
-            self._prompt_values(item, scene, step, []),
-        )
-        data_urls = [image_to_data_url(path) for path in images]
-        messages = build_messages(prompt=prompt, images=data_urls, system_prompt=step.system_prompt)
-        result = await self.client.chat(
-            messages,
-            model=model,
-            temperature=step.temperature,
-            top_p=step.top_p,
-            max_tokens=step.max_tokens,
-            json_schema=step.json_schema,
-        )
-        if not result.text:
-            raise PipelineError(f"empty response for step {step.id}")
+            data_urls = [image_to_data_url(path) for path in images]
+            messages = build_messages(
+                prompt=prompt,
+                images=data_urls,
+                system_prompt=effective.system_prompt,
+            )
+            result = await self.client.chat(
+                messages,
+                model=model,
+                temperature=effective.temperature,
+                top_p=effective.top_p,
+                max_tokens=effective.max_tokens,
+                json_schema=effective.json_schema,
+                extra_body=self._extra_body(effective),
+            )
+            if not result.text:
+                raise PipelineError(f"empty response for step {step.id}")
+            if result.finish_reason == "length" and attempt == 0:
+                attempt += 1
+                if effective.type == "video" and effective.max_frames > 1:
+                    reduced = max(1, effective.max_frames // 2)
+                    log.warning(
+                        "step %s hit the context limit; retrying with %d frames",
+                        step.id,
+                        reduced,
+                    )
+                    effective = effective.model_copy(update={"max_frames": reduced})
+                    continue
+                if effective.max_tokens < 2048:
+                    bumped = min(2048, effective.max_tokens * 2)
+                    log.warning(
+                        "step %s was truncated; retrying with max_tokens=%d",
+                        step.id,
+                        bumped,
+                    )
+                    effective = effective.model_copy(update={"max_tokens": bumped})
+                    continue
+            if result.finish_reason == "length":
+                log.warning("step %s is still truncated after retry", step.id)
+            break
         self.db.upsert_caption(
             scene.id,
             step_id=step.id,
@@ -542,6 +600,7 @@ class PipelineRunner:
             model=result.model or model,
             text=result.text,
             usage=result.usage,
+            finish_reason=result.finish_reason,
             latency_ms=result.latency_ms,
         )
         self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
@@ -555,38 +614,56 @@ class PipelineRunner:
         key: str,
     ) -> None:
         vocabulary = self._tag_vocabulary()
-        prompt = render_prompt(
-            step.prompt,
-            self._prompt_values(item, scene, step, vocabulary),
-        )
-        schema = step.json_schema or {
-            "type": "object",
-            "properties": {
-                "tags": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "maxItems": step.max_tags,
-                }
-            },
-            "required": ["tags"],
-            "additionalProperties": False,
-        }
-        messages = build_messages(prompt=prompt, system_prompt=step.system_prompt)
-        result = await self.client.chat(
-            messages,
-            model=model,
-            temperature=step.temperature,
-            top_p=step.top_p,
-            max_tokens=step.max_tokens,
-            json_schema=schema,
-        )
-        pairs = parse_tags(
-            result.text,
-            allowed=set(vocabulary) if not step.allow_new_tags else None,
-            allow_new=step.allow_new_tags,
-            min_confidence=step.min_confidence,
-            limit=step.max_tags,
-        )
+        effective = step
+        attempt = 0
+        while True:
+            prompt = render_prompt(
+                effective.prompt,
+                self._prompt_values(item, scene, effective, vocabulary),
+            )
+            schema = effective.json_schema or {
+                "type": "object",
+                "properties": {
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": effective.max_tags,
+                    }
+                },
+                "required": ["tags"],
+                "additionalProperties": False,
+            }
+            messages = build_messages(prompt=prompt, system_prompt=effective.system_prompt)
+            result = await self.client.chat(
+                messages,
+                model=model,
+                temperature=effective.temperature,
+                top_p=effective.top_p,
+                max_tokens=effective.max_tokens,
+                json_schema=schema,
+                extra_body=self._extra_body(effective),
+            )
+            try:
+                pairs = parse_tags(
+                    result.text,
+                    allowed=set(vocabulary) if not effective.allow_new_tags else None,
+                    allow_new=effective.allow_new_tags,
+                    min_confidence=effective.min_confidence,
+                    limit=effective.max_tags,
+                )
+                break
+            except PipelineError:
+                if attempt == 0 and effective.max_tokens < 2048:
+                    attempt += 1
+                    bumped = min(2048, effective.max_tokens * 2)
+                    log.warning(
+                        "tag step %s returned unusable JSON; retrying with max_tokens=%d",
+                        step.id,
+                        bumped,
+                    )
+                    effective = effective.model_copy(update={"max_tokens": bumped})
+                    continue
+                raise
         self.db.set_scene_tags(
             scene.id,
             pairs,
@@ -604,6 +681,7 @@ class PipelineRunner:
             model=result.model or model,
             text=json.dumps([name for name, _ in pairs]),
             usage=result.usage,
+            finish_reason=result.finish_reason,
             latency_ms=result.latency_ms,
         )
         self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")

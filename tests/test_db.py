@@ -267,3 +267,23 @@ def test_migration_dedupes_historical_captions(db: Database, settings):
     db._migrate()
     captions = db.get_captions(scene.id)
     assert [caption.text for caption in captions] == ["second"]
+
+
+def test_caption_finish_reason_roundtrip(db: Database):
+    item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
+    scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
+    caption = db.upsert_caption(
+        scene.id,
+        step_id="describe",
+        step_name="Describe",
+        step_hash="h",
+        method="image",
+        prompt="p",
+        model="m",
+        text="cut off",
+        finish_reason="length",
+    )
+    assert caption.finish_reason == "length"
+    assert db.get_captions(scene.id)[0].finish_reason == "length"
+    rows = list(db.iter_export_rows())
+    assert rows[0]["scenes"][0]["captions"][0]["finish_reason"] == "length"

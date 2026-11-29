@@ -77,6 +77,7 @@ Useful settings:
 | `text_model` | `unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M` | model id for tag steps |
 | `concurrency` | `2` | parallel scene workers |
 | `request_timeout` | `600` | per-request timeout in seconds |
+| `disable_thinking` | `true` | send `chat_template_kwargs={"enable_thinking": false}`; ignored by templates without that flag |
 | `allowed_roots` | `[]` | if set, only paths under these roots may be ingested |
 | `host` / `port` | `127.0.0.1` / `8731` | API server binding |
 
@@ -106,7 +107,7 @@ delete steps) with a raw-JSON escape hatch behind the "raw JSON" toggle. See
       "id": "video_action",
       "prompt": "These frames are samples from one scene…",
       "max_clip_seconds": 15.0,     // cap the captioned segment length
-      "max_frames": 8
+      "max_frames": 4               // 4-6 keeps multi-image prompts inside a 4k context
     },
     {
       "type": "tags",
@@ -131,6 +132,18 @@ when `include_previous_captions` is true. Captions are cached by a hash of the
 step definition plus the resolved model, so editing a prompt or model
 invalidates only that step.
 
+Thinking-capable models (Gemma 4, Qwen3, …) often emit their chain of thought
+as the message content, which burns the token budget and cuts the caption off.
+oznach sends `chat_template_kwargs={"enable_thinking": false}` by default (the
+`disable_thinking` setting) and ignores it on models that do not support it.
+Each step can also override arbitrary request fields with `extra_body`, e.g.
+`{"chat_template_kwargs": {"enable_thinking": false}}`.
+
+If a response still hits the limit (`finish_reason == "length"`), the runner
+retries once: video steps halve `max_frames`, other steps double `max_tokens`
+(up to 2048). Captions that remain truncated are stored with their
+`finish_reason` and shown with a **truncated** badge in the web UI.
+
 ## Export schema
 
 ```jsonc
@@ -148,7 +161,13 @@ invalidates only that step.
       "end": 4.2,
       "duration": 4.2,
       "captions": [
-        { "step_id": "describe", "method": "image", "text": "…", "model": "…" }
+        {
+          "step_id": "describe",
+          "method": "image",
+          "text": "…",
+          "model": "…",
+          "finish_reason": "stop"
+        }
       ],
       "tags": ["night", "1girl"]
     }

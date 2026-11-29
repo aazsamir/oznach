@@ -23,7 +23,7 @@ from .config import Settings
 from .db import Database
 from .jobs import JobManager
 from .llamacpp import LlamaClient, LlamaError
-from .runner import PipelineRunner, RunOptions
+from .runner import PipelineRunner
 from .schemas import (
     ExportRow,
     IngestRequest,
@@ -52,7 +52,9 @@ class JobCreate(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
-class SceneCaptionRequest(BaseModel):
+class CaptionRequest(BaseModel):
+    """Body for the caption endpoints (one scene, or every scene of a media)."""
+
     step_ids: list[str] | None = None
     force: bool = False
 
@@ -134,6 +136,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "created": model.created,
                     "owned_by": model.owned_by,
                     "modalities": model.modalities,
+                    "output_modalities": model.output_modalities,
                 }
                 for model in models
             ]
@@ -306,35 +309,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return FileResponse(frame)
 
-    @app.post("/api/scenes/{scene_id}/caption", response_model=SceneDetail)
+    @app.post("/api/scenes/{scene_id}/caption", response_model=Job, status_code=202)
     async def caption_scene(
         scene_id: int,
-        body: SceneCaptionRequest | None = None,
+        body: CaptionRequest | None = None,
         state: AppState = Depends(get_state),
-    ) -> SceneDetail:
-        body = body or SceneCaptionRequest()
+    ) -> Job:
+        """Queue captioning for one scene and return the job immediately.
+
+        Captioning talks to a local LLM and can take minutes, so the work runs
+        as a background job: poll ``GET /api/jobs/{id}`` for ``done``/``total``
+        (one unit per pipeline step) and ``GET /api/scenes/{id}`` for the result.
+        """
+
+        body = body or CaptionRequest()
         scene = state.db.get_scene(scene_id)
         if scene is None:
             raise HTTPException(status_code=404, detail="scene not found")
-        item = state.db.get_media(scene.media_id)
-        if item is None:
+        if state.db.get_media(scene.media_id) is None:
             raise HTTPException(status_code=404, detail="media not found")
-        runner = PipelineRunner(state.db, state.settings)
-        try:
-            await runner.caption_scene(
-                item,
-                scene,
-                state.db.get_pipeline(),
-                options=RunOptions(force=body.force, step_ids=body.step_ids),
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        refreshed = state.db.get_scene(scene_id)
-        assert refreshed is not None
-        return SceneDetail(
-            **refreshed.model_dump(),
-            captions=state.db.get_captions(scene_id),
-            tags=state.db.get_scene_tags(scene_id),
+        return await state.jobs.submit(
+            JobKind.CAPTION,
+            {
+                "scene_id": scene_id,
+                "force": body.force,
+                "step_ids": body.step_ids,
+            },
+        )
+
+    @app.post("/api/media/{media_id}/caption", response_model=Job, status_code=202)
+    async def caption_media(
+        media_id: int,
+        body: CaptionRequest | None = None,
+        state: AppState = Depends(get_state),
+    ) -> Job:
+        """Queue captioning for every scene of a media item, one at a time.
+
+        Returns 202 with the job; poll ``GET /api/jobs/{id}`` for progress
+        (one unit per step per scene).
+        """
+
+        body = body or CaptionRequest()
+        if state.db.get_media(media_id) is None:
+            raise HTTPException(status_code=404, detail="media not found")
+        return await state.jobs.submit(
+            JobKind.CAPTION,
+            {
+                "media_id": media_id,
+                "force": body.force,
+                "step_ids": body.step_ids,
+            },
         )
 
     # -- jobs --------------------------------------------------------------

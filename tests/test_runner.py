@@ -257,6 +257,43 @@ async def test_run_only_selected_steps(tmp_path: Path, image_file: Path):
     db.close()
 
 
+class _FailsOnFirstStep(FakeClient):
+    """Raises for the first caption call, then behaves like FakeClient."""
+
+    async def chat(self, messages, **kwargs):
+        if not self.calls:
+            self.calls.append({"messages": messages, **kwargs})
+            raise RuntimeError("model exploded")
+        return await super().chat(messages, **kwargs)
+
+
+@requires_ffmpeg
+async def test_failing_step_keeps_other_steps(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    runner = PipelineRunner(db, settings, client=_FailsOnFirstStep())
+    db.set_pipeline(
+        Pipeline(
+            steps=[
+                ImageCaptionStep(id="boom", prompt="x"),
+                ImageCaptionStep(id="fine", prompt="y"),
+            ]
+        )
+    )
+    item = runner.ingest([image_file])[0]
+    runner.prepare_media(item.id)
+    scene = db.list_scenes(item.id)[0]
+
+    with pytest.raises(PipelineError, match="boom: model exploded"):
+        await runner.caption_scene(item, scene, db.get_pipeline())
+
+    # The healthy step still landed, and the scene records what broke.
+    assert [caption.step_id for caption in db.get_captions(scene.id)] == ["fine"]
+    refreshed = db.get_scene(scene.id)
+    assert refreshed is not None and "boom: model exploded" in (refreshed.error or "")
+    db.close()
+
+
 @requires_ffmpeg
 async def test_tag_step(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)

@@ -152,9 +152,22 @@ def test_media_not_found(client: TestClient):
     assert client.get("/api/scenes/999").status_code == 404
 
 
+def wait_for_job(client: TestClient, job_id: int, timeout: float = 15.0) -> dict:
+    """Poll a job until it settles (the API returns 202 and the UI polls)."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in {"done", "failed", "cancelled"}:
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not finish in {timeout}s")
+
+
 @requires_ffmpeg
 def test_caption_scene_endpoint(client: TestClient, image_file: Path, monkeypatch):
-    from oznach import app as app_module
+    from oznach.runner import PipelineRunner
 
     class StubClient:
         async def chat(self, messages, **kwargs):
@@ -165,22 +178,41 @@ def test_caption_scene_endpoint(client: TestClient, image_file: Path, monkeypatc
         async def close(self):
             pass
 
-    original = app_module.PipelineRunner
-
     def factory(db, settings, on_progress=None):
-        return original(db, settings, client=StubClient(), on_progress=on_progress)
+        return PipelineRunner(db, settings, client=StubClient(), on_progress=on_progress)
 
-    monkeypatch.setattr(app_module, "PipelineRunner", factory)
-    pipeline = Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")])
+    # The endpoint queues a background job, so the stub has to reach JobManager.
+    monkeypatch.setattr(client.app.state.oz.jobs, "runner_factory", factory)
+    pipeline = Pipeline(
+        steps=[
+            ImageCaptionStep(id="describe", prompt="x"),
+            ImageCaptionStep(id="describe_again", prompt="y"),
+        ]
+    )
     client.put("/api/pipeline", json=pipeline.model_dump(mode="json"))
     response = client.post("/api/media/ingest", json={"paths": [str(image_file)]})
     media_id = response.json()[0]["id"]
     client.post(f"/api/media/{media_id}/prepare")
     scene_id = client.get(f"/api/media/{media_id}").json()["scenes"][0]["id"]
+
     response = client.post(f"/api/scenes/{scene_id}/caption", json={})
-    assert response.status_code == 200
-    captions = response.json()["captions"]
-    assert captions[0]["text"] == "stub caption"
+    assert response.status_code == 202
+    job = response.json()
+    assert job["kind"] == "caption"
+    assert job["params"]["scene_id"] == scene_id
+
+    finished = wait_for_job(client, job["id"])
+    assert finished["status"] == "done"
+    # One job unit per pipeline step, so the UI can draw a progress bar.
+    assert (finished["done"], finished["total"]) == (2, 2)
+
+    detail = client.get(f"/api/scenes/{scene_id}").json()
+    assert [caption["text"] for caption in detail["captions"]] == ["stub caption", "stub caption"]
+
+
+def test_caption_scene_endpoint_404(client: TestClient):
+    assert client.post("/api/scenes/999/caption", json={}).status_code == 404
+    assert client.post("/api/media/999/caption", json={}).status_code == 404
 
 
 @requires_ffmpeg

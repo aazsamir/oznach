@@ -200,8 +200,9 @@ with a **truncated** badge in the web UI.
 | GET | `/api/scenes/{id}` | scene detail |
 | GET | `/api/scenes/{id}/keyframe` | keyframe image |
 | GET | `/api/scenes/{id}/frame?position=0.5` | arbitrary frame |
-| POST | `/api/scenes/{id}/caption` | re-caption one scene |
-| POST | `/api/jobs` | start a background job |
+| POST | `/api/scenes/{id}/caption` | queue a re-caption job for one scene (202) |
+| POST | `/api/media/{id}/caption` | queue a re-caption job for every scene, one at a time (202) |
+| POST | `/api/jobs` | start a background job (`run`, `prepare`, `ingest`) |
 | GET | `/api/jobs` | list jobs |
 | GET | `/api/jobs/{id}` | job detail |
 | POST | `/api/jobs/{id}/cancel` | cancel a job |

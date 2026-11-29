@@ -473,23 +473,63 @@ class PipelineRunner:
             for step in pipeline.enabled_steps
             if options.step_ids is None or step.id in options.step_ids
         ]
-        for step in steps:
+        total = len(steps)
+        errors: list[str] = []
+        for index, step in enumerate(steps, start=1):
             if self.cancelled:
                 break
             model = self._resolve_model(pipeline, step)
             key = step_cache_key(step, model)
             if not options.force and self.db.get_caption(scene.id, step.id, key):
                 done.append(step.id)
+                self._emit_step("caption_step_done", scene, step, index, total, cached=True)
                 continue
+            self._emit_step("caption_step_start", scene, step, index, total)
             try:
                 await self._run_step(item, scene, step, model, key)
             except Exception as exc:
-                self.db.update_scene(scene.id, status=SceneStatus.ERROR, error=str(exc))
-                raise
+                # One broken step (bad frame, model error, ...) must not throw
+                # away the captions the other steps already produced.
+                message = f"{step.id}: {exc}"
+                errors.append(message)
+                self.db.update_scene(scene.id, status=SceneStatus.ERROR, error=message)
+                self._emit_step("caption_step_failed", scene, step, index, total, error=str(exc))
+                continue
             done.append(step.id)
+            self._emit_step("caption_step_done", scene, step, index, total)
+        if errors:
+            self.db.update_scene(scene.id, status=SceneStatus.ERROR, error="; ".join(errors))
+            raise PipelineError("; ".join(errors))
         if not self.cancelled and len(done) == len(steps):
             self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
         return done
+
+    def _emit_step(
+        self,
+        kind: str,
+        scene: Scene,
+        step: CaptionStep,
+        index: int,
+        total: int,
+        *,
+        cached: bool = False,
+        error: str | None = None,
+    ) -> None:
+        """Report per-step progress for a single scene (used by caption jobs)."""
+
+        self._emit(
+            {
+                "type": kind,
+                "scene_id": scene.id,
+                "media_id": scene.media_id,
+                "step_id": step.id,
+                "step_name": step.name,
+                "index": index,
+                "total": total,
+                "error": error,
+                "cached": cached,
+            }
+        )
 
     async def _run_step(
         self,

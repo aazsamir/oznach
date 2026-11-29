@@ -103,11 +103,15 @@
 
           <fieldset class="editor-section">
             <legend>Default models</legend>
+            <p class="hint">Suggestions come from <code>/v1/models</code> — you can still type any model id. <span id="models-status"></span></p>
             <div class="form-grid">
-              <label>Image model <input id="pl-image-model" type="text" placeholder="server default" /></label>
-              <label>Video model <input id="pl-video-model" type="text" placeholder="server default" /></label>
-              <label>Text model <input id="pl-text-model" type="text" placeholder="server default" /></label>
+              <label>Image model <input id="pl-image-model" type="text" list="model-options-image" placeholder="server default" autocomplete="off" spellcheck="false" /></label>
+              <label>Video model <input id="pl-video-model" type="text" list="model-options-video" placeholder="server default" autocomplete="off" spellcheck="false" /></label>
+              <label>Text model <input id="pl-text-model" type="text" list="model-options-text" placeholder="server default" autocomplete="off" spellcheck="false" /></label>
             </div>
+            <datalist id="model-options-image"></datalist>
+            <datalist id="model-options-video"></datalist>
+            <datalist id="model-options-text"></datalist>
           </fieldset>
 
           <div class="editor-section">
@@ -197,7 +201,13 @@
           <div class="row">
             <button id="media-back">Back</button>
             <button id="media-prepare">Re-detect scenes</button>
+            <button id="media-recaption">Re-caption all scenes</button>
+            <button id="media-caption-stop" class="danger" hidden>Stop</button>
           </div>
+        </div>
+        <div class="row" id="media-caption-progress" hidden>
+          <div class="progress"><span></span></div>
+          <span class="scene-progress-label" id="media-caption-label"></span>
         </div>
         <div id="media-detail"></div>
       </div>
@@ -216,6 +226,11 @@
         <div class="scene-actions">
           <button class="recaption">Re-caption</button>
         </div>
+      </div>
+      <div class="scene-progress" hidden>
+        <div class="progress"><span></span></div>
+        <span class="scene-progress-label"></span>
+        <button type="button" class="scene-stop danger">Stop</button>
       </div>
       <div class="scene-captions"></div>
     </article>

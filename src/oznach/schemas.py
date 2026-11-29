@@ -61,6 +61,8 @@ class JobKind(str, Enum):
     RUN = "run"
     PREPARE = "prepare"
     INGEST = "ingest"
+    # Caption a single scene (one or more steps) in the background.
+    CAPTION = "caption"
 
 
 # ---------------------------------------------------------------------------

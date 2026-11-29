@@ -65,6 +65,7 @@ class ModelInfo:
     created: int | None = None
     owned_by: str | None = None
     modalities: list[str] = field(default_factory=list)
+    output_modalities: list[str] = field(default_factory=list)
 
 
 def image_to_data_url(path: str | Path, *, max_side: int | None = None) -> str:
@@ -170,15 +171,18 @@ class LlamaClient:
             if not isinstance(entry, dict) or "id" not in entry:
                 continue
             modalities: list[str] = []
+            output_modalities: list[str] = []
             architecture = entry.get("architecture")
             if isinstance(architecture, dict):
                 modalities = list(architecture.get("input_modalities") or [])
+                output_modalities = list(architecture.get("output_modalities") or [])
             models.append(
                 ModelInfo(
                     id=entry["id"],
                     created=entry.get("created"),
                     owned_by=entry.get("owned_by"),
                     modalities=modalities,
+                    output_modalities=output_modalities,
                 )
             )
         return models

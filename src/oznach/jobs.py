@@ -16,8 +16,8 @@ from typing import Any
 
 from .config import Settings
 from .db import Database
-from .runner import PipelineRunner, RunOptions
-from .schemas import Job, JobKind, JobStatus
+from .runner import PipelineError, PipelineRunner, RunOptions
+from .schemas import Job, JobKind, JobStatus, Scene
 
 log = logging.getLogger(__name__)
 
@@ -126,6 +126,8 @@ class JobManager:
                 await self._run_prepare(runner, job)
             elif job.kind is JobKind.RUN:
                 await self._run_pipeline(runner, job)
+            elif job.kind is JobKind.CAPTION:
+                await self._run_caption(runner, job)
             else:  # pragma: no cover - defensive
                 raise ValueError(f"unknown job kind {job.kind}")
             final = self.db.get_job(job_id)
@@ -149,6 +151,77 @@ class JobManager:
                         "job": final.model_dump(mode="json"),
                     }
                 )
+
+    async def _run_caption(self, runner: PipelineRunner, job: Job) -> None:
+        """Caption one scene, or every scene of a media item, one at a time.
+
+        ``total``/``done``/``failed`` track pipeline steps, so a media-wide run
+        reports progress across ``scenes * steps`` units.
+        """
+
+        params = job.params
+        pipeline = self.db.get_pipeline()
+        options = RunOptions(
+            force=bool(params.get("force", False)),
+            step_ids=params.get("step_ids"),
+        )
+        steps = [
+            step
+            for step in pipeline.enabled_steps
+            if options.step_ids is None or step.id in options.step_ids
+        ]
+        scenes = self._scenes_for_caption(params)
+        items = {
+            scene.media_id: self.db.get_media(scene.media_id) for scene in scenes
+        }
+        for media_id, item in items.items():
+            if item is None:
+                raise ValueError(f"media {media_id} not found")
+        self.db.update_job(job.id, total=len(scenes) * len(steps))
+
+        # The runner emits caption_step_* events; count the finished ones so
+        # GET /api/jobs/{id} (what the UI polls) reports real progress.
+        broadcast = runner.on_progress
+        watched = {scene.id for scene in scenes}
+
+        def on_progress(event: dict[str, Any]) -> None:
+            if event.get("scene_id") in watched:
+                if event.get("type") == "caption_step_done":
+                    self.db.increment_job(job.id, done=1)
+                elif event.get("type") == "caption_step_failed":
+                    self.db.increment_job(job.id, failed=1)
+            if broadcast is not None:
+                broadcast(event)
+
+        runner.on_progress = on_progress
+        errors: list[str] = []
+        try:
+            for scene in scenes:
+                if runner.cancelled:
+                    break
+                try:
+                    await runner.caption_scene(
+                        items[scene.media_id], scene, pipeline, options=options
+                    )
+                except Exception as exc:
+                    # One bad scene must not stop the rest of the media item.
+                    errors.append(f"scene {scene.idx + 1}: {exc}")
+        finally:
+            runner.on_progress = broadcast
+        if errors:
+            raise PipelineError("; ".join(errors))
+
+    def _scenes_for_caption(self, params: dict[str, Any]) -> list[Scene]:
+        if params.get("scene_id") is not None:
+            scene_id = int(params["scene_id"])
+            scene = self.db.get_scene(scene_id)
+            if scene is None:
+                raise ValueError(f"scene {scene_id} not found")
+            return [scene]
+        media_id = int(params.get("media_id") or 0)
+        if self.db.get_media(media_id) is None:
+            raise ValueError(f"media {media_id} not found")
+        return self.db.list_scenes(media_id)
 
     def _run_ingest(self, runner: PipelineRunner, job: Job) -> None:
         params = job.params

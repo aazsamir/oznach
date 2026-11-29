@@ -89,6 +89,21 @@ def test_extract_frames(video_file: Path, tmp_path: Path):
 
 
 @requires_ffmpeg
+def test_extract_frame_at_stream_end(video_file: Path, tmp_path: Path):
+    # Seeking to the end (one frame past the last picture) used to make ffmpeg
+    # write nothing at all and blame the jpeg encoder.
+    duration = media_mod.probe(video_file).duration
+    for index, timestamp in enumerate((duration, duration - 0.001)):
+        dest = tmp_path / f"end_{index}.jpg"
+        media_mod.extract_frame(video_file, timestamp, dest)
+        assert dest.exists() and dest.stat().st_size > 0
+
+    frames = media_mod.extract_frames(video_file, 0.0, duration, 3, tmp_path / "tail")
+    assert [frame.exists() for frame in frames] == [True, True, True]
+    assert all(frame.stat().st_size > 0 for frame in frames)
+
+
+@requires_ffmpeg
 def test_extract_frame_max_side(image_file: Path, tmp_path: Path):
     dest = tmp_path / "scaled.jpg"
     media_mod.extract_frame(image_file, 0.0, dest, max_side=32)

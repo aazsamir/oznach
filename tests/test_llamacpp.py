@@ -188,7 +188,10 @@ async def test_list_models():
                     {
                         "id": "model-a",
                         "owned_by": "local",
-                        "architecture": {"input_modalities": ["text", "image"]},
+                        "architecture": {
+                            "input_modalities": ["text", "image"],
+                            "output_modalities": ["text"],
+                        },
                     },
                     {"id": "model-b"},
                     {"nope": True},
@@ -203,6 +206,8 @@ async def test_list_models():
         await client.close()
     assert [model.id for model in models] == ["model-a", "model-b"]
     assert models[0].modalities == ["text", "image"]
+    assert models[0].output_modalities == ["text"]
+    assert models[1].output_modalities == []
 
 
 async def test_list_models_http_error():

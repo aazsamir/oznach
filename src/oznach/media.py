@@ -261,6 +261,27 @@ def _scale_filter(max_side: int | None) -> str | None:
     return f"scale='if(gt(iw,ih),min({max_side},iw),-2)':'if(gt(iw,ih),-2,min({max_side},ih))'"
 
 
+def _frame_args(path: str | Path, dest: str | Path, seek: list[str], scale: str | None) -> list[str]:
+    args = [
+        "ffmpeg",
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        *seek,
+        "-i",
+        str(path),
+        "-frames:v",
+        "1",
+        "-q:v",
+        "2",
+    ]
+    if scale:
+        args.extend(["-vf", scale])
+    args.extend(["-y", str(dest)])
+    return args
+
+
 def extract_frame(
     path: str | Path,
     timestamp: float,
@@ -272,30 +293,19 @@ def extract_frame(
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    args = [
-        "ffmpeg",
-        "-hide_banner",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-ss",
-        f"{max(0.0, timestamp):.3f}",
-        "-i",
-        str(path),
-        "-frames:v",
-        "1",
-        "-q:v",
-        "2",
-    ]
     scale = _scale_filter(max_side)
-    if scale:
-        args.extend(["-vf", scale])
-    args.extend(["-y", str(dest)])
-    result = _run(args, timeout=120.0)
+    seek = ["-ss", f"{max(0.0, timestamp):.3f}"]
+    result = _run(_frame_args(path, dest, seek, scale), timeout=120.0)
     if result.returncode != 0 or not dest.exists():
-        raise MediaError(
-            f"frame extraction failed for {path} at {timestamp:.3f}s: {result.stderr.strip()[:500]}"
-        )
+        # A timestamp at (or within one frame of) the end of the stream has no
+        # frame at or after it: ffmpeg decodes nothing and blames the jpeg
+        # encoder ("Non full-range YUV is non-standard"). Take the tail instead.
+        fallback = _run(_frame_args(path, dest, ["-sseof", "-0.5"], scale), timeout=120.0)
+        if fallback.returncode != 0 or not dest.exists():
+            raise MediaError(
+                f"frame extraction failed for {path} at {timestamp:.3f}s: "
+                f"{result.stderr.strip()[:500]}"
+            )
     return dest
 
 
@@ -319,6 +329,11 @@ def extract_frames(
     else:
         step = length / (count - 1) if length > 0 else 0.0
         timestamps = [start + i * step for i in range(count)]
+    # Keep samples off the very end: the stream stops one frame past its last
+    # picture, so a sample exactly at ``end`` has nothing to decode.
+    if length > 0:
+        last = max(start, end - min(0.1, length / 2))
+        timestamps = [min(max(start, timestamp), last) for timestamp in timestamps]
     frames: list[Path] = []
     for index, timestamp in enumerate(timestamps):
         dest = dest_dir / f"frame_{index:03d}.jpg"

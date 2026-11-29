@@ -44,6 +44,60 @@ async def test_run_job(tmp_path: Path, image_file: Path):
 
 
 @requires_ffmpeg
+async def test_caption_media_job(tmp_path: Path, image_file: Path):
+    settings, db = _setup(tmp_path)
+    client = FakeClient()
+    manager = JobManager(db, settings, runner_factory=_factory(client))
+    runner = PipelineRunner(db, settings, client=client)
+    item = runner.ingest([image_file])[0]
+    # Three scenes for one image: captions are stubbed, so the frames do not
+    # need to exist. Job progress must cover scenes * steps units.
+    db.replace_scenes(item.id, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
+    scenes = db.list_scenes(item.id)
+    assert len(scenes) == 3
+
+    job = await manager.submit(JobKind.CAPTION, {"media_id": item.id, "force": True})
+    assert job.total == 0  # only known once the run starts
+    finished = await manager.wait(job.id)
+    assert finished.status is JobStatus.DONE
+    assert (finished.done, finished.total, finished.failed) == (3, 3, 0)
+    assert all(db.get_captions(scene.id) for scene in scenes)
+    await manager.shutdown()
+    db.close()
+
+
+class _SlowClient(FakeClient):
+    """FakeClient with a small delay, so a job can be cancelled mid-run."""
+
+    async def chat(self, messages, **kwargs):
+        await asyncio.sleep(0.2)
+        return await super().chat(messages, **kwargs)
+
+
+@requires_ffmpeg
+async def test_cancel_caption_media_job(tmp_path: Path, image_file: Path):
+    settings, db = _setup(tmp_path)
+    client = _SlowClient()
+    manager = JobManager(db, settings, runner_factory=_factory(client))
+    runner = PipelineRunner(db, settings, client=client)
+    item = runner.ingest([image_file])[0]
+    db.replace_scenes(item.id, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
+    scenes = db.list_scenes(item.id)
+
+    job = await manager.submit(JobKind.CAPTION, {"media_id": item.id, "force": True})
+    await asyncio.sleep(0.3)  # first scene is underway
+    assert await manager.cancel(job.id) is True
+
+    finished = await manager.wait(job.id)
+    assert finished.status is JobStatus.CANCELLED
+    assert 0 < finished.done < finished.total
+    assert db.get_captions(scenes[0].id)
+    assert not db.get_captions(scenes[-1].id)
+    await manager.shutdown()
+    db.close()
+
+
+@requires_ffmpeg
 async def test_ingest_job(tmp_path: Path, image_file: Path):
     settings, db = _setup(tmp_path)
     manager = JobManager(db, settings, runner_factory=_factory(FakeClient()))

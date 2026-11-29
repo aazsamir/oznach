@@ -9,6 +9,11 @@ const state = {
   pipeline: null,
   jobs: [],
   detail: null,
+  models: null,
+  modelsLoaded: false,
+  // Set while a media-wide re-caption job runs, so the SSE stream can refresh
+  // the scene cards as their captions land.
+  captionWatch: null,
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -74,6 +79,57 @@ function toast(message, kind = "info") {
   const node = el("div", { class: `toast ${kind}` }, message);
   document.body.append(node);
   setTimeout(() => node.remove(), 4000);
+}
+
+/* ---------------------------------------------------------------- models */
+// Suggestions for the model inputs: every loaded model id from /v1/models.
+// The inputs stay free-text, so an unknown or not-yet-loaded id still works.
+function modelsFor(kind) {
+  const all = state.models ?? [];
+  // Skip pure image generators (e.g. image/photomodel:*) — they cannot caption.
+  const chat = all.filter((model) => {
+    const out = model.output_modalities ?? [];
+    return !out.length || out.includes("text");
+  });
+  const models = chat.length ? chat : all;
+  if (kind === "text") return models;
+  const vision = models.filter((model) => (model.modalities ?? []).includes("image"));
+  // Servers that do not report modalities: offer everything rather than nothing.
+  return vision.length ? vision : models;
+}
+
+function fillModelDatalists() {
+  for (const kind of ["image", "video", "text"]) {
+    const list = $(`#model-options-${kind}`);
+    if (!list) continue;
+    // Value only: browsers render the datalist row from `label` when it is
+    // present (Chrome showed "input: image" instead of the model id).
+    list.replaceChildren(...modelsFor(kind).map((model) => el("option", { value: model.id })));
+  }
+}
+
+async function loadModelOptions({ force = false } = {}) {
+  const status = $("#models-status");
+  if (state.modelsLoaded && !force) {
+    fillModelDatalists();
+    return state.models;
+  }
+  if (status) status.textContent = "loading…";
+  try {
+    const body = await api("/api/models");
+    state.models = body.models ?? [];
+    state.modelsLoaded = true;
+    if (status) {
+      const total = state.models.length;
+      status.textContent = total ? `found ${total} model${total === 1 ? "" : "s"}` : "no models loaded";
+    }
+  } catch (error) {
+    state.models = [];
+    state.modelsLoaded = false;
+    if (status) status.textContent = "model list unavailable — type an id";
+  }
+  fillModelDatalists();
+  return state.models;
 }
 
 /* --------------------------------------------------------------- routing */
@@ -300,8 +356,244 @@ function sceneTimeLabel(scene) {
   return `${fmtTime(scene.start)} → ${fmtTime(scene.end)} (${fmtTime(scene.end - scene.start)})`;
 }
 
+function applySceneUpdate(article, updated) {
+  article.querySelector(".scene-time").textContent = sceneTimeLabel(updated);
+  renderSceneTags(article.querySelector(".scene-tags"), updated);
+  renderSceneCaptions(article.querySelector(".scene-captions"), updated);
+  const index = (state.detail?.scenes || []).findIndex((item) => item.id === updated.id);
+  if (index >= 0) state.detail.scenes[index] = updated;
+}
+
+/* ------------------------------------------------------- scene captions */
+// Captioning a scene is a background job (the HTTP call returns 202 with the
+// job), so the card polls it and paints a progress bar until it settles.
+const CAPTION_POLL_MS = 500;
+const CAPTION_POLL_LIMIT_MS = 30 * 60 * 1000;
+const JOB_FINISHED = new Set(["done", "failed", "cancelled"]);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function sceneProgress(article) {
+  const box = article.querySelector(".scene-progress");
+  return {
+    box,
+    bar: box ? box.querySelector(".progress > span") : null,
+    label: box ? box.querySelector(".scene-progress-label") : null,
+  };
+}
+
+function paintSceneProgress(article, job) {
+  const { box, bar, label } = sceneProgress(article);
+  if (!box) return;
+  const total = job.total || 0;
+  const finished = Math.min(total, (job.done || 0) + (job.failed || 0));
+  const stopping = job.cancel_requested && !JOB_FINISHED.has(job.status);
+  const waiting = job.status === "queued" || total === 0;
+  box.hidden = false;
+  box.classList.toggle("indeterminate", waiting || stopping);
+  if (bar) bar.style.width = total ? `${(finished / total) * 100}%` : "100%";
+  if (label) {
+    if (stopping) label.textContent = "stopping…";
+    else if (waiting) label.textContent = job.status === "queued" ? "queued…" : "captioning…";
+    else label.textContent = `step ${Math.max(1, finished)}/${total}`;
+  }
+}
+
+async function pollJob(jobId, { isAlive, onUpdate }) {
+  const started = Date.now();
+  for (;;) {
+    const job = await api(`/api/jobs/${jobId}`);
+    if (!isAlive()) return null;
+    onUpdate(job);
+    if (JOB_FINISHED.has(job.status)) return job;
+    if (Date.now() - started > CAPTION_POLL_LIMIT_MS) {
+      throw new Error("caption job is still running — see the Jobs view");
+    }
+    await sleep(CAPTION_POLL_MS);
+  }
+}
+
+/* ------------------------------------------------- media-wide recaption */
+// "Re-caption all scenes" queues one job on the server that walks the scenes
+// one at a time; the bar follows the job and the cards update from SSE events.
+function paintMediaCaption(job) {
+  const box = $("#media-caption-progress");
+  const label = $("#media-caption-label");
+  if (!box) return;
+  const bar = box.querySelector(".progress > span");
+  const total = job.total || 0;
+  const finished = Math.min(total, (job.done || 0) + (job.failed || 0));
+  const stopping = job.cancel_requested && !JOB_FINISHED.has(job.status);
+  const waiting = job.status === "queued" || total === 0;
+  box.hidden = false;
+  box.classList.toggle("indeterminate", waiting || stopping);
+  if (bar) bar.style.width = total ? `${(finished / total) * 100}%` : "100%";
+  if (label) {
+    if (stopping) label.textContent = "stopping…";
+    else if (waiting) label.textContent = job.status === "queued" ? "queuing…" : "captioning…";
+    else label.textContent = `${finished}/${total} steps`;
+  }
+}
+
+function resetMediaCaption() {
+  const box = $("#media-caption-progress");
+  const button = $("#media-recaption");
+  const stop = $("#media-caption-stop");
+  if (box) {
+    box.hidden = true;
+    box.classList.remove("indeterminate");
+  }
+  if (button) {
+    button.disabled = false;
+    button.textContent = "Re-caption all scenes";
+  }
+  if (stop) {
+    stop.hidden = true;
+    stop.disabled = false;
+    stop.textContent = "Stop";
+  }
+}
+
+async function cancelJob(jobId) {
+  try {
+    await api(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
+  }
+}
+
+function sceneArticle(sceneId) {
+  return $(`.scene[data-scene-id="${sceneId}"]`);
+}
+
+async function refreshSceneCard(sceneId) {
+  const article = sceneArticle(sceneId);
+  if (!article) return;
+  try {
+    applySceneUpdate(article, await api(`/api/scenes/${sceneId}`));
+  } catch (_) {
+    /* the final refresh covers anything that failed here */
+  }
+}
+
+async function refreshSceneCards() {
+  const mediaId = state.detail?.id;
+  if (!mediaId) return;
+  let detail;
+  try {
+    detail = await api(`/api/media/${mediaId}`);
+  } catch (_) {
+    return;
+  }
+  state.detail = detail;
+  for (const scene of detail.scenes) {
+    const article = sceneArticle(scene.id);
+    if (article) applySceneUpdate(article, scene);
+  }
+}
+
+async function startMediaCaption(mediaId) {
+  if (state.captionWatch) return;
+  const button = $("#media-recaption");
+  button.disabled = true;
+  button.textContent = "queuing…";
+  paintMediaCaption({ status: "queued", total: 0, done: 0, failed: 0 });
+  try {
+    const job = await api(`/api/media/${mediaId}/caption`, {
+      method: "POST",
+      body: JSON.stringify({ force: true }),
+    });
+    button.textContent = "captioning…";
+    paintMediaCaption(job);
+    const stop = $("#media-caption-stop");
+    if (stop) {
+      stop.hidden = false;
+      stop.disabled = false;
+      stop.textContent = "Stop";
+    }
+    state.captionWatch = { jobId: job.id, mediaId };
+    const finished = await pollJob(job.id, {
+      isAlive: () => true,
+      onUpdate: (current) => paintMediaCaption(current),
+    });
+    await refreshSceneCards();
+    if (finished.status === "done") {
+      toast("all scenes re-captioned", "ok");
+    } else if (finished.status === "cancelled") {
+      toast("caption job stopped", "info");
+    } else {
+      throw new Error(finished.error || `job ${finished.status}`);
+    }
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
+  } finally {
+    state.captionWatch = null;
+    resetMediaCaption();
+  }
+}
+
+async function startSceneCaption(article, scene) {
+  if (article.dataset.captioning === "1") return;
+  article.dataset.captioning = "1";
+  const button = article.querySelector(".recaption");
+  const stop = article.querySelector(".scene-stop");
+  const { box, bar, label } = sceneProgress(article);
+  button.disabled = true;
+  button.textContent = "queuing…";
+  if (box) box.hidden = false;
+  if (bar) bar.style.width = "0%";
+  if (label) label.textContent = "queued…";
+  if (stop) {
+    stop.disabled = false;
+    stop.textContent = "Stop";
+  }
+  try {
+    const job = await api(`/api/scenes/${scene.id}/caption`, {
+      method: "POST",
+      body: JSON.stringify({ force: true }),
+    });
+    article.dataset.captionJob = String(job.id);
+    button.textContent = "working…";
+    paintSceneProgress(article, job);
+    const finished = await pollJob(job.id, {
+      isAlive: () => article.isConnected,
+      onUpdate: (current) => paintSceneProgress(article, current),
+    });
+    // Navigated away while it ran: the job finishes on its own.
+    if (finished === null) return;
+    if (finished.status === "done") {
+      applySceneUpdate(article, await api(`/api/scenes/${scene.id}`));
+      toast("scene re-captioned", "ok");
+    } else if (finished.status === "cancelled") {
+      // Steps that finished before the stop are still worth showing.
+      applySceneUpdate(article, await api(`/api/scenes/${scene.id}`));
+      toast("caption job stopped", "info");
+    } else {
+      // A failed job may still have captioned some steps: show what landed.
+      applySceneUpdate(article, await api(`/api/scenes/${scene.id}`));
+      throw new Error(finished.error || `job ${finished.status}`);
+    }
+  } catch (error) {
+    if (article.isConnected) toast(`error: ${error.message}`, "bad");
+  } finally {
+    delete article.dataset.captioning;
+    delete article.dataset.captionJob;
+    button.disabled = false;
+    button.textContent = "Re-caption";
+    if (stop) {
+      stop.disabled = false;
+      stop.textContent = "Stop";
+    }
+    if (box) {
+      box.hidden = true;
+      box.classList.remove("indeterminate");
+    }
+  }
+}
+
 async function openMedia(id) {
   showView("media");
+  if (!state.captionWatch) resetMediaCaption();
   $("#media-detail").replaceChildren(el("div", { class: "output" }, "loading…"));
   let detail;
   try {
@@ -342,6 +634,7 @@ async function openMedia(id) {
   for (const scene of detail.scenes) {
     const tpl = $("#tpl-scene").content.cloneNode(true);
     const article = tpl.querySelector(".scene");
+    article.dataset.sceneId = String(scene.id);
     article.querySelector(".scene-title").textContent = `Scene ${scene.idx + 1}`;
     article.querySelector(".scene-time").textContent = sceneTimeLabel(scene);
     const img = article.querySelector(".scene-thumb");
@@ -349,29 +642,18 @@ async function openMedia(id) {
     img.onerror = () => { img.style.opacity = "0.15"; };
     renderSceneTags(article.querySelector(".scene-tags"), scene);
     renderSceneCaptions(article.querySelector(".scene-captions"), scene);
-    article.querySelector(".recaption").addEventListener("click", async (event) => {
-      const button = event.currentTarget;
-      button.disabled = true;
-      button.textContent = "working…";
-      try {
-        const updated = await api(`/api/scenes/${scene.id}/caption`, {
-          method: "POST",
-          body: JSON.stringify({ force: true }),
-        });
-        // Update just this card from the response: no full reload, no stale
-        // fetch, and the video keeps its playback position.
-        article.querySelector(".scene-time").textContent = sceneTimeLabel(updated);
-        renderSceneTags(article.querySelector(".scene-tags"), updated);
-        renderSceneCaptions(article.querySelector(".scene-captions"), updated);
-        const index = (state.detail?.scenes || []).findIndex((item) => item.id === scene.id);
-        if (index >= 0) state.detail.scenes[index] = updated;
-        toast("scene re-captioned", "ok");
-      } catch (error) {
-        toast(`error: ${error.message}`, "bad");
-      } finally {
-        button.disabled = false;
-        button.textContent = "Re-caption";
-      }
+    article.querySelector(".recaption").addEventListener("click", () => {
+      // Update just this card when the job finishes: no full reload, no stale
+      // fetch, and the video keeps its playback position.
+      startSceneCaption(article, scene);
+    });
+    article.querySelector(".scene-stop").addEventListener("click", async (event) => {
+      const stop = event.currentTarget;
+      const jobId = Number(article.dataset.captionJob || 0);
+      if (!jobId) return;
+      stop.disabled = true;
+      stop.textContent = "Stopping…";
+      await cancelJob(jobId);
     });
     if (videoEl) {
       article.classList.add("clickable");
@@ -635,7 +917,12 @@ function stepCard(step, index) {
     { class: "form-grid" },
     labelled(
       "System prompt",
-      el("input", { type: "text", class: "step-system", value: step.system_prompt ?? "", placeholder: "optional" })
+      el(
+        "textarea",
+        { class: "step-system", rows: "3", spellcheck: "false", placeholder: "optional" },
+        step.system_prompt ?? ""
+      ),
+      { wide: true }
     ),
     labelled(
       "Temperature",
@@ -805,6 +1092,7 @@ async function loadPipeline() {
     state.pipeline = pipeline;
     renderPipelineEditor(pipeline);
     $("#pipeline-output").textContent = "";
+    loadModelOptions({ force: true });
   } catch (error) {
     $("#pipeline-output").textContent = `error: ${error.message}`;
   }
@@ -1000,7 +1288,11 @@ function renderJobs() {
         "div",
         { class: "job-row" },
         el("span", { class: `badge ${job.status}` }, job.status),
-        el("span", { class: "meta" }, `#${job.id} ${job.kind}`),
+        el(
+          "span",
+          { class: "meta" },
+          job.kind === "caption" ? `#${job.id} caption · scene ${job.params?.scene_id ?? "?"}` : `#${job.id} ${job.kind}`
+        ),
         el("div", { class: "progress" }, el("span", { style: `width:${progress}%` })),
         el("span", { class: "meta" }, `${job.done}/${total}${job.failed ? ` (${job.failed} failed)` : ""}`),
         ["queued", "running"].includes(job.status)
@@ -1064,6 +1356,13 @@ function connectEvents() {
     if (payload.type === "media_progress") {
       loadStats();
     }
+    if (
+      state.captionWatch &&
+      payload.job_id === state.captionWatch.jobId &&
+      payload.type === "caption_step_done"
+    ) {
+      refreshSceneCard(payload.scene_id);
+    }
   };
 }
 
@@ -1110,6 +1409,19 @@ function bind() {
 
   $("#media-back").addEventListener("click", () => {
     location.hash = "#/dashboard";
+  });
+  $("#media-recaption").addEventListener("click", () => {
+    if (state.detail) startMediaCaption(state.detail.id);
+  });
+  $("#media-caption-stop").addEventListener("click", async (event) => {
+    const watch = state.captionWatch;
+    if (!watch) return;
+    const stop = event.currentTarget;
+    stop.disabled = true;
+    stop.textContent = "Stopping…";
+    const label = $("#media-caption-label");
+    if (label) label.textContent = "stopping…";
+    await cancelJob(watch.jobId);
   });
   $("#media-prepare").addEventListener("click", async () => {
     if (!state.detail) return;

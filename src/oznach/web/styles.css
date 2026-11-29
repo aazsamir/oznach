@@ -465,3 +465,99 @@ textarea {
   color: var(--muted);
 }
 
+
+/* ------------------------------------------------- scene timeline */
+.detail-video {
+  width: 100%;
+  max-height: 420px;
+  margin-top: 12px;
+  border-radius: 8px;
+  background: #000;
+}
+
+.scene-timeline {
+  margin: 10px 0 16px;
+  user-select: none;
+}
+
+.scene-track {
+  position: relative;
+  height: 34px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.scene-segment {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  padding: 0;
+  border: 0;
+  border-right: 1px solid rgba(0, 0, 0, .45);
+  border-radius: 0;
+  color: #0b0e14;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.scene-segment:hover {
+  filter: brightness(1.18);
+}
+
+.scene-segment.active {
+  box-shadow: inset 0 0 0 2px #fff;
+  z-index: 2;
+}
+
+.scene-segment-label {
+  pointer-events: none;
+  opacity: .75;
+}
+
+.scene-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #fff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, .9);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.scene-color-0 { background: #6f8cff; }
+.scene-color-1 { background: #56c596; }
+.scene-color-2 { background: #e0a458; }
+.scene-color-3 { background: #b47cff; }
+.scene-color-4 { background: #e06c75; }
+.scene-color-5 { background: #4fc3d9; }
+
+.scene-timeline-legend {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.scene.clickable {
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+
+.scene.clickable:hover {
+  border-color: var(--accent);
+  background: rgba(124, 156, 255, .04);
+}
+
+.scene.clickable:hover .scene-thumb {
+  filter: brightness(1.1);
+}

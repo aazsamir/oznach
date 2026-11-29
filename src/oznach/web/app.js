@@ -173,6 +173,100 @@ async function loadDashboard() {
 }
 
 /* ---------------------------------------------------------- media detail */
+function seekVideoTo(video, seconds) {
+  if (!video) return;
+  const target = Math.max(0, Number(seconds) || 0);
+  const wasPlaying = !video.paused;
+  const apply = () => {
+    try {
+      video.currentTime = Math.min(target, video.duration || target);
+    } catch (_) {
+      /* metadata not ready yet */
+    }
+    if (wasPlaying) video.play().catch(() => {});
+  };
+  if (video.readyState >= 1) apply();
+  else video.addEventListener("loadedmetadata", apply, { once: true });
+}
+
+function ensureVisible(node) {
+  if (!node) return;
+  const rect = node.getBoundingClientRect();
+  if (rect.top < 0 || rect.bottom > window.innerHeight) {
+    node.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+function buildSceneTimeline(detail, video) {
+  const scenes = detail.scenes || [];
+  const duration =
+    Number(detail.duration) || (scenes.length ? Number(scenes[scenes.length - 1].end) : 0);
+  if (!duration || !scenes.length) return null;
+
+  const track = el("div", {
+    class: "scene-track",
+    title: "Click a scene to jump to its start",
+  });
+  const playhead = el("div", { class: "scene-playhead" });
+  const segments = [];
+
+  scenes.forEach((scene, index) => {
+    const left = Math.max(0, Math.min(100, (scene.start / duration) * 100));
+    const width = Math.max(0.5, Math.min(100 - left, ((scene.end - scene.start) / duration) * 100));
+    const segment = el(
+      "button",
+      {
+        type: "button",
+        class: `scene-segment scene-color-${index % 6}`,
+        style: `left:${left}%;width:${width}%`,
+        title: `Scene ${index + 1} · ${fmtTime(scene.start)} → ${fmtTime(scene.end)}`,
+      },
+      el("span", { class: "scene-segment-label" }, String(index + 1))
+    );
+    segment.addEventListener("click", (event) => {
+      event.stopPropagation();
+      seekVideoTo(video, scene.start);
+    });
+    segments.push(segment);
+    track.append(segment);
+  });
+  track.append(playhead);
+
+  const legend = el(
+    "div",
+    { class: "scene-timeline-legend" },
+    el("span", {}, "0:00"),
+    el("span", {}, `${scenes.length} scene${scenes.length === 1 ? "" : "s"}`),
+    el("span", {}, fmtTime(duration))
+  );
+
+  const timeline = el("div", { class: "scene-timeline" }, track, legend);
+
+  const update = () => {
+    const time = Number(video.currentTime) || 0;
+    const ratio = duration ? Math.min(1, Math.max(0, time / duration)) : 0;
+    playhead.style.left = `${ratio * 100}%`;
+    scenes.forEach((scene, index) => {
+      const active = time >= scene.start && time < scene.end;
+      segments[index]?.classList.toggle("active", active);
+    });
+  };
+
+  track.addEventListener("click", (event) => {
+    if (event.target.closest(".scene-segment")) return;
+    const rect = track.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    seekVideoTo(video, ratio * duration);
+  });
+
+  video.addEventListener("timeupdate", update);
+  video.addEventListener("seeked", update);
+  video.addEventListener("loadedmetadata", update);
+  update();
+  return timeline;
+}
+
 async function openMedia(id) {
   showView("media");
   $("#media-detail").replaceChildren(el("div", { class: "output" }, "loading…"));
@@ -197,10 +291,17 @@ async function openMedia(id) {
       el("a", { class: "button", href: `/api/media/${detail.id}/file`, target: "_blank" }, "Open file")
     )
   );
+  let videoEl = null;
   if (detail.kind === "video") {
-    children.push(
-      el("video", { src: `/api/media/${detail.id}/file`, controls: true, style: "width:100%;max-height:420px;margin-top:12px;border-radius:8px;" })
-    );
+    videoEl = el("video", {
+      class: "detail-video",
+      src: `/api/media/${detail.id}/file`,
+      controls: true,
+      preload: "metadata",
+    });
+    children.push(videoEl);
+    const timeline = buildSceneTimeline(detail, videoEl);
+    if (timeline) children.push(timeline);
   }
   if (!detail.scenes.length) {
     children.push(el("div", { class: "output" }, "No scenes yet — press 'Re-detect scenes'."));
@@ -247,6 +348,16 @@ async function openMedia(id) {
         button.textContent = "Re-caption";
       }
     });
+    if (videoEl) {
+      article.classList.add("clickable");
+      article.addEventListener("click", (event) => {
+        if (event.target.closest("button, a, input, textarea, select, summary, details")) return;
+        const selection = window.getSelection();
+        if (selection && selection.toString()) return;
+        seekVideoTo(videoEl, scene.start);
+        ensureVisible(videoEl);
+      });
+    }
     children.push(article);
   }
   container.replaceChildren(...children);

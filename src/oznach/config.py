@@ -60,9 +60,9 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8731
     keep_artifacts: bool = True
-    # Send chat_template_kwargs={"enable_thinking": false} to the server.
-    # llama.cpp ignores it for models whose template has no such flag.
-    disable_thinking: bool = True
+    # Opt-in: send chat_template_kwargs={"enable_thinking": false} to the
+    # server. llama.cpp ignores it for models whose template has no such flag.
+    disable_thinking: bool = False
     max_side: int = 1280
     jpeg_quality: int = 3
     # Directory where the web UI assets live; defaults to the packaged assets.

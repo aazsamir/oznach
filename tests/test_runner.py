@@ -360,8 +360,18 @@ async def test_run_over_all_media(tmp_path: Path, image_file: Path):
 
 
 # ------------------------------------------------------ truncation handling
-def test_extra_body_disables_thinking(tmp_path: Path):
+def test_extra_body_empty_by_default(tmp_path: Path):
     settings = _settings(tmp_path)
+    db = _db(settings)
+    runner = PipelineRunner(db, settings, client=FakeClient())
+    assert runner._extra_body(ImageCaptionStep(id="a", prompt="x")) is None
+    db.close()
+
+
+def test_extra_body_disables_thinking_when_enabled(tmp_path: Path):
+    from dataclasses import replace
+
+    settings = replace(_settings(tmp_path), disable_thinking=True)
     db = _db(settings)
     runner = PipelineRunner(db, settings, client=FakeClient())
     step = ImageCaptionStep(id="a", prompt="x")
@@ -469,4 +479,71 @@ async def test_truncated_tags_retry(tmp_path: Path, image_file: Path):
     assert client.calls[1]["max_tokens"] == 100
     scene = db.list_scenes(item.id)[0]
     assert [tag.tag.name for tag in db.get_scene_tags(scene.id)] == ["night"]
+    db.close()
+
+
+@requires_ffmpeg
+async def test_truncated_image_caption_retries_until_complete(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient(
+        responses=[
+            ChatResult(text="cut1", finish_reason="length"),
+            ChatResult(text="cut2", finish_reason="length"),
+            ChatResult(text="complete", finish_reason="stop"),
+        ]
+    )
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x", max_tokens=512)]))
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    assert [call["max_tokens"] for call in client.calls] == [512, 1024, 2048]
+    caption = db.get_captions(db.list_scenes(item.id)[0].id)[0]
+    assert caption.text == "complete"
+    assert caption.finish_reason == "stop"
+    db.close()
+
+
+@requires_ffmpeg
+async def test_video_truncation_reduces_frames_then_tokens(tmp_path: Path, video_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient(
+        responses=[
+            ChatResult(
+                text="cut",
+                finish_reason="length",
+                usage={"prompt_tokens": 3900},
+            ),
+            ChatResult(
+                text="cut",
+                finish_reason="length",
+                usage={"prompt_tokens": 2000},
+            ),
+            ChatResult(text="complete", finish_reason="stop"),
+        ]
+    )
+    runner = PipelineRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            steps=[
+                VideoCaptionStep(
+                    id="video",
+                    prompt="x",
+                    max_frames=8,
+                    max_tokens=512,
+                    max_clip_seconds=1.0,
+                )
+            ],
+            scene_detection=SceneDetection(enabled=False),
+        )
+    )
+    item = runner.ingest([video_file])[0]
+    await runner.run_media(item.id)
+    frame_counts = [
+        len([part for part in call["messages"][-1]["content"] if part["type"] == "image_url"])
+        for call in client.calls
+    ]
+    assert frame_counts == [8, 4, 4]
+    assert [call["max_tokens"] for call in client.calls] == [512, 512, 1024]
     db.close()

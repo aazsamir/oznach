@@ -143,9 +143,9 @@ def default_pipeline() -> Pipeline:
         notes=(
             "Scene-level captioning for images and videos. Image steps run on "
             "one keyframe per scene; video steps sample frames across the "
-            "scene (capped by max_clip_seconds). Thinking/reasoning output is "
-            "disabled by default so captions are not truncated. Edit prompts "
-            "freely."
+            "scene (capped by max_clip_seconds). Truncated responses are "
+            "retried with a larger budget and flagged; set disable_thinking if "
+            "a model dumps its reasoning into the caption. Edit prompts freely."
         ),
         scene_detection=SceneDetection(
             enabled=True,

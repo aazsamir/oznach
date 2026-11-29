@@ -567,12 +567,17 @@ class PipelineRunner:
             )
             if not result.text:
                 raise PipelineError(f"empty response for step {step.id}")
-            if result.finish_reason == "length" and attempt == 0:
+            if result.finish_reason == "length" and attempt < 3:
                 attempt += 1
-                if effective.type == "video" and effective.max_frames > 1:
+                prompt_tokens = int((result.usage or {}).get("prompt_tokens", 0) or 0)
+                if (
+                    effective.type == "video"
+                    and effective.max_frames > 1
+                    and (prompt_tokens == 0 or prompt_tokens > 2500)
+                ):
                     reduced = max(1, effective.max_frames // 2)
                     log.warning(
-                        "step %s hit the context limit; retrying with %d frames",
+                        "step %s filled the context window; retrying with %d frames",
                         step.id,
                         reduced,
                     )
@@ -588,7 +593,7 @@ class PipelineRunner:
                     effective = effective.model_copy(update={"max_tokens": bumped})
                     continue
             if result.finish_reason == "length":
-                log.warning("step %s is still truncated after retry", step.id)
+                log.warning("step %s is still truncated after retries", step.id)
             break
         self.db.upsert_caption(
             scene.id,

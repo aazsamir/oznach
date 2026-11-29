@@ -21,7 +21,18 @@ async function api(path, options = {}) {
     let detail = response.statusText;
     try {
       const body = await response.json();
-      detail = body.detail || JSON.stringify(body);
+      if (typeof body.detail === "string") {
+        detail = body.detail;
+      } else if (Array.isArray(body.detail)) {
+        detail = body.detail
+          .map((item) => {
+            const where = Array.isArray(item.loc) ? item.loc.join(".") : "";
+            return where ? `${where}: ${item.msg}` : item.msg;
+          })
+          .join("; ");
+      } else {
+        detail = JSON.stringify(body.detail ?? body);
+      }
     } catch (_) {
       /* ignore */
     }
@@ -242,33 +253,491 @@ async function openMedia(id) {
 }
 
 /* ------------------------------------------------------------- pipeline */
+const STEP_LABELS = { image: "Image", video: "Video", tags: "Tags" };
+
+function stepDefaults(type) {
+  const base = {
+    type,
+    id: type === "tags" ? "tags" : "step",
+    name: "",
+    enabled: true,
+    prompt: "",
+    system_prompt: null,
+    temperature: 0.2,
+    top_p: null,
+    max_tokens: 512,
+    json_schema: null,
+    include_previous_captions: false,
+  };
+  if (type === "image") {
+    return {
+      ...base,
+      name: "Scene description",
+      prompt: "Describe this scene in detail: the people, what they are doing, their clothing and appearance, the setting, and the lighting. Be concrete and factual.",
+      frame_position: 0.5,
+      max_side: null,
+    };
+  }
+  if (type === "video") {
+    return {
+      ...base,
+      name: "Video action",
+      prompt: "These frames are samples from a single video scene, in chronological order. Describe what happens in the scene: the action, how the people move, and how the scene changes from the first frame to the last.",
+      max_clip_seconds: 12,
+      max_frames: 8,
+      max_side: null,
+    };
+  }
+  return {
+    ...base,
+    name: "Tags",
+    prompt: "Pick the tags that apply to this scene from the allowed list. Use only tags from the list. Prefer specific tags over generic ones. Return at most {max_tags} tags.\n\nAllowed tags:\n{tag_list}\n\nScene captions:\n{captions}\n\nReturn JSON only, matching the given schema.",
+    include_previous_captions: true,
+    max_tags: 20,
+    allow_new_tags: false,
+    min_confidence: 0,
+  };
+}
+
+function uniqueStepId(base, steps) {
+  const used = new Set(steps.map((step) => step.id));
+  if (!used.has(base)) return base;
+  let index = 2;
+  while (used.has(`${base}_${index}`)) index += 1;
+  return `${base}_${index}`;
+}
+
+function emptyToNull(value) {
+  const trimmed = String(value ?? "").trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+function nullableNumber(value) {
+  const trimmed = String(value ?? "").trim();
+  if (trimmed === "") return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function numberOr(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function labelled(text, input, { wide = false } = {}) {
+  return el("label", { class: wide ? "wide" : "" }, text, input);
+}
+
+function checkbox(label, className, checked) {
+  return el(
+    "label",
+    { class: "check" },
+    el("input", { type: "checkbox", class: className, checked }),
+    label
+  );
+}
+
+function renderPipelineEditor(pipeline) {
+  state.pipelineDraft = structuredClone(pipeline);
+  $("#pl-name").value = pipeline.name ?? "default";
+  $("#pl-version").value = pipeline.version ?? 1;
+  $("#pl-notes").value = pipeline.notes ?? "";
+  const detection = pipeline.scene_detection ?? {};
+  $("#sd-enabled").checked = detection.enabled !== false;
+  $("#sd-threshold").value = detection.threshold ?? 0.35;
+  $("#sd-min").value = detection.min_scene_seconds ?? 1;
+  $("#sd-max").value = detection.max_scene_seconds ?? "";
+  $("#sd-skip-start").value = detection.skip_start_seconds ?? 0;
+  $("#sd-skip-end").value = detection.skip_end_seconds ?? 0;
+  $("#pl-image-model").value = pipeline.default_image_model ?? "";
+  $("#pl-video-model").value = pipeline.default_video_model ?? "";
+  $("#pl-text-model").value = pipeline.default_text_model ?? "";
+  renderSteps();
+}
+
+function readPipelineMeta() {
+  const draft = state.pipelineDraft;
+  draft.name = $("#pl-name").value.trim() || "default";
+  draft.version = Math.max(1, numberOr($("#pl-version").value, 1));
+  draft.notes = $("#pl-notes").value;
+  draft.scene_detection = {
+    enabled: $("#sd-enabled").checked,
+    threshold: Math.min(1, Math.max(0.01, numberOr($("#sd-threshold").value, 0.35))),
+    min_scene_seconds: Math.max(0, numberOr($("#sd-min").value, 0)),
+    max_scene_seconds: nullableNumber($("#sd-max").value),
+    skip_start_seconds: Math.max(0, numberOr($("#sd-skip-start").value, 0)),
+    skip_end_seconds: Math.max(0, numberOr($("#sd-skip-end").value, 0)),
+  };
+  draft.default_image_model = emptyToNull($("#pl-image-model").value);
+  draft.default_video_model = emptyToNull($("#pl-video-model").value);
+  draft.default_text_model = emptyToNull($("#pl-text-model").value);
+}
+
+function typeFields(step) {
+  if (step.type === "image") {
+    return [
+      labelled(
+        "Frame position (0 = start, 1 = end)",
+        el("input", {
+          type: "number",
+          class: "f-frame-position",
+          step: "0.05",
+          min: "0",
+          max: "1",
+          value: step.frame_position ?? 0.5,
+        })
+      ),
+      labelled(
+        "Max side (px, optional)",
+        el("input", {
+          type: "number",
+          class: "f-max-side",
+          min: "64",
+          placeholder: "original",
+          value: step.max_side ?? "",
+        })
+      ),
+    ];
+  }
+  if (step.type === "video") {
+    return [
+      labelled(
+        "Max clip seconds",
+        el("input", {
+          type: "number",
+          class: "f-max-clip",
+          step: "0.5",
+          min: "0.1",
+          value: step.max_clip_seconds ?? 12,
+        })
+      ),
+      labelled(
+        "Max frames",
+        el("input", {
+          type: "number",
+          class: "f-max-frames",
+          min: "1",
+          max: "64",
+          value: step.max_frames ?? 8,
+        })
+      ),
+      labelled(
+        "Max side (px, optional)",
+        el("input", {
+          type: "number",
+          class: "f-max-side",
+          min: "64",
+          placeholder: "original",
+          value: step.max_side ?? "",
+        })
+      ),
+    ];
+  }
+  return [
+    labelled(
+      "Max tags",
+      el("input", {
+        type: "number",
+        class: "f-max-tags",
+        min: "1",
+        max: "200",
+        value: step.max_tags ?? 20,
+      })
+    ),
+    labelled(
+      "Min confidence",
+      el("input", {
+        type: "number",
+        class: "f-min-confidence",
+        step: "0.01",
+        min: "0",
+        max: "1",
+        value: step.min_confidence ?? 0,
+      })
+    ),
+    checkbox("Allow new tags", "f-allow-new", step.allow_new_tags === true),
+  ];
+}
+
+function stepCard(step, index) {
+  const card = el("article", {
+    class: "step-card",
+    dataset: { index: String(index), type: step.type },
+  });
+
+  const head = el(
+    "header",
+    { class: "step-head" },
+    el("span", { class: `step-badge type-${step.type}` }, STEP_LABELS[step.type] ?? step.type),
+    labelled(
+      "id",
+      el("input", { type: "text", class: "step-id", value: step.id, spellcheck: "false" })
+    ),
+    labelled(
+      "name",
+      el("input", { type: "text", class: "step-name", value: step.name ?? "", placeholder: "optional label" })
+    ),
+    checkbox("enabled", "step-enabled", step.enabled !== false),
+    el(
+      "div",
+      { class: "step-actions" },
+      el("button", { type: "button", dataset: { action: "up" }, title: "move up" }, "↑"),
+      el("button", { type: "button", dataset: { action: "down" }, title: "move down" }, "↓"),
+      el("button", { type: "button", dataset: { action: "duplicate" }, title: "duplicate" }, "⧉"),
+      el("button", { type: "button", dataset: { action: "delete" }, class: "danger", title: "delete" }, "✕")
+    )
+  );
+
+  const prompt = labelled(
+    "Prompt",
+    el("textarea", { class: "step-prompt", rows: "4", spellcheck: "false" }, step.prompt ?? ""),
+    { wide: true }
+  );
+
+  const body = el(
+    "div",
+    { class: "form-grid" },
+    labelled(
+      "System prompt",
+      el("input", { type: "text", class: "step-system", value: step.system_prompt ?? "", placeholder: "optional" })
+    ),
+    labelled(
+      "Temperature",
+      el("input", {
+        type: "number",
+        class: "step-temperature",
+        step: "0.05",
+        min: "0",
+        max: "2",
+        value: step.temperature ?? 0.2,
+      })
+    ),
+    labelled(
+      "Top P",
+      el("input", {
+        type: "number",
+        class: "step-top-p",
+        step: "0.01",
+        min: "0",
+        max: "1",
+        placeholder: "default",
+        value: step.top_p ?? "",
+      })
+    ),
+    labelled(
+      "Max tokens",
+      el("input", {
+        type: "number",
+        class: "step-max-tokens",
+        min: "1",
+        value: step.max_tokens ?? 512,
+      })
+    ),
+    checkbox("include previous captions", "step-include-prev", step.include_previous_captions === true)
+  );
+
+  const typeBox = el("div", { class: "form-grid type-fields" }, ...typeFields(step));
+
+  const schemaText = step.json_schema ? JSON.stringify(step.json_schema, null, 2) : "";
+  const advanced = el(
+    "details",
+    { class: "advanced" },
+    el("summary", {}, "JSON schema / advanced"),
+    el("textarea", {
+      class: "step-json-schema",
+      rows: "5",
+      spellcheck: "false",
+      placeholder: "optional JSON schema for constrained decoding",
+    }, schemaText)
+  );
+
+  card.append(head, prompt, body, typeBox, advanced);
+  return card;
+}
+
+function renderSteps() {
+  const container = $("#steps-editor");
+  container.replaceChildren(
+    ...state.pipelineDraft.steps.map((step, index) => stepCard(step, index))
+  );
+  if (!state.pipelineDraft.steps.length) {
+    container.append(
+      el("p", { class: "output" }, "No steps yet — add one with the buttons above.")
+    );
+  }
+}
+
+function findStepField(target) {
+  const card = target.closest(".step-card");
+  if (!card) return null;
+  const index = Number(card.dataset.index);
+  const step = state.pipelineDraft.steps[index];
+  if (!step) return null;
+  return { card, index, step };
+}
+
+function onStepInput(event) {
+  const found = findStepField(event.target);
+  if (!found) return;
+  const { card, step } = found;
+  const target = event.target;
+  const classes = target.classList;
+
+  if (classes.contains("step-id")) step.id = target.value.trim();
+  else if (classes.contains("step-name")) step.name = target.value;
+  else if (classes.contains("step-enabled")) step.enabled = target.checked;
+  else if (classes.contains("step-prompt")) step.prompt = target.value;
+  else if (classes.contains("step-system")) step.system_prompt = emptyToNull(target.value);
+  else if (classes.contains("step-temperature")) step.temperature = numberOr(target.value, 0.2);
+  else if (classes.contains("step-top-p")) step.top_p = nullableNumber(target.value);
+  else if (classes.contains("step-max-tokens")) step.max_tokens = Math.max(1, numberOr(target.value, 512));
+  else if (classes.contains("step-include-prev")) step.include_previous_captions = target.checked;
+  else if (classes.contains("f-frame-position")) step.frame_position = Math.min(1, Math.max(0, numberOr(target.value, 0.5)));
+  else if (classes.contains("f-max-side")) step.max_side = nullableNumber(target.value);
+  else if (classes.contains("f-max-clip")) step.max_clip_seconds = Math.max(0.1, numberOr(target.value, 12));
+  else if (classes.contains("f-max-frames")) step.max_frames = Math.max(1, Math.min(64, numberOr(target.value, 8)));
+  else if (classes.contains("f-max-tags")) step.max_tags = Math.max(1, Math.min(200, numberOr(target.value, 20)));
+  else if (classes.contains("f-min-confidence")) step.min_confidence = Math.min(1, Math.max(0, numberOr(target.value, 0)));
+  else if (classes.contains("f-allow-new")) step.allow_new_tags = target.checked;
+  else if (classes.contains("step-json-schema")) {
+    const text = target.value.trim();
+    if (text === "") {
+      step.json_schema = null;
+      card.classList.remove("has-error");
+      delete card.dataset.schemaError;
+      return;
+    }
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("must be a JSON object");
+      }
+      step.json_schema = parsed;
+      card.classList.remove("has-error");
+      delete card.dataset.schemaError;
+    } catch (error) {
+      card.classList.add("has-error");
+      card.dataset.schemaError = "1";
+      $("#pipeline-output").textContent = `invalid JSON schema in step ${step.id}: ${error.message}`;
+    }
+  }
+}
+
+function onStepAction(event) {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const found = findStepField(button);
+  if (!found) return;
+  const { index } = found;
+  const steps = state.pipelineDraft.steps;
+  const action = button.dataset.action;
+
+  if ($$(".step-card.has-error").length) {
+    toast("fix the invalid JSON schema first", "bad");
+    return;
+  }
+
+  if (action === "delete") {
+    steps.splice(index, 1);
+  } else if (action === "up" && index > 0) {
+    [steps[index - 1], steps[index]] = [steps[index], steps[index - 1]];
+  } else if (action === "down" && index < steps.length - 1) {
+    [steps[index], steps[index + 1]] = [steps[index + 1], steps[index]];
+  } else if (action === "duplicate") {
+    const copy = structuredClone(steps[index]);
+    copy.id = uniqueStepId(copy.id, steps);
+    steps.splice(index + 1, 0, copy);
+  } else {
+    return;
+  }
+  renderSteps();
+}
+
+function addStep(type) {
+  readPipelineMeta();
+  const steps = state.pipelineDraft.steps;
+  const step = stepDefaults(type);
+  step.id = uniqueStepId(step.id, steps);
+  steps.push(step);
+  renderSteps();
+  $("#steps-editor").lastElementChild?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
 async function loadPipeline() {
   try {
-    state.pipeline = await api("/api/pipeline");
-    $("#pipeline-json").value = JSON.stringify(state.pipeline, null, 2);
+    const pipeline = await api("/api/pipeline");
+    state.pipeline = pipeline;
+    renderPipelineEditor(pipeline);
     $("#pipeline-output").textContent = "";
   } catch (error) {
     $("#pipeline-output").textContent = `error: ${error.message}`;
   }
 }
 
-async function savePipeline() {
-  const raw = $("#pipeline-json").value;
-  let parsed;
+function toggleRawPipeline() {
+  const raw = $("#pipeline-raw-toggle").checked;
+  if (raw) {
+    readPipelineMeta();
+    $("#pipeline-json").value = JSON.stringify(state.pipelineDraft, null, 2);
+  }
+  $("#pipeline-form").hidden = raw;
+  $("#pipeline-raw").hidden = !raw;
+}
+
+function applyRawPipeline() {
   try {
-    parsed = JSON.parse(raw);
+    const parsed = JSON.parse($("#pipeline-json").value);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("pipeline must be a JSON object");
+    }
+    state.pipeline = parsed;
+    renderPipelineEditor(parsed);
+    $("#pipeline-raw-toggle").checked = false;
+    toggleRawPipeline();
+    $("#pipeline-output").textContent = "JSON applied to form";
   } catch (error) {
     $("#pipeline-output").textContent = `invalid JSON: ${error.message}`;
-    return;
+  }
+}
+
+async function savePipeline() {
+  let payload;
+  if ($("#pipeline-raw-toggle").checked) {
+    try {
+      payload = JSON.parse($("#pipeline-json").value);
+    } catch (error) {
+      $("#pipeline-output").textContent = `invalid JSON: ${error.message}`;
+      return;
+    }
+  } else {
+    readPipelineMeta();
+    if ($$(".step-card.has-error").length) {
+      $("#pipeline-output").textContent = "fix the invalid JSON schema before saving";
+      return;
+    }
+    payload = state.pipelineDraft;
   }
   try {
-    const saved = await api("/api/pipeline", { method: "PUT", body: JSON.stringify(parsed) });
+    const saved = await api("/api/pipeline", { method: "PUT", body: JSON.stringify(payload) });
     state.pipeline = saved;
-    $("#pipeline-json").value = JSON.stringify(saved, null, 2);
+    renderPipelineEditor(saved);
     $("#pipeline-output").textContent = "saved";
     toast("pipeline saved", "ok");
   } catch (error) {
     $("#pipeline-output").textContent = `error: ${error.message}`;
+  }
+}
+
+async function resetPipeline() {
+  if (!confirm("Reset the pipeline to defaults?")) return;
+  try {
+    const pipeline = await api("/api/pipeline/reset", { method: "POST" });
+    state.pipeline = pipeline;
+    renderPipelineEditor(pipeline);
+    $("#pipeline-output").textContent = "reset to defaults";
+    toast("pipeline reset", "ok");
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
   }
 }
 
@@ -516,17 +985,15 @@ function bind() {
 
   $("#pipeline-reload").addEventListener("click", loadPipeline);
   $("#pipeline-save").addEventListener("click", savePipeline);
-  $("#pipeline-reset").addEventListener("click", async () => {
-    if (!confirm("Reset the pipeline to defaults?")) return;
-    try {
-      const pipeline = await api("/api/pipeline/reset", { method: "POST" });
-      state.pipeline = pipeline;
-      $("#pipeline-json").value = JSON.stringify(pipeline, null, 2);
-      toast("pipeline reset", "ok");
-    } catch (error) {
-      toast(`error: ${error.message}`, "bad");
-    }
+  $("#pipeline-reset").addEventListener("click", resetPipeline);
+  $("#pipeline-raw-toggle").addEventListener("change", toggleRawPipeline);
+  $("#pipeline-apply-json").addEventListener("click", applyRawPipeline);
+  $$("[data-add-step]").forEach((button) => {
+    button.addEventListener("click", () => addStep(button.dataset.addStep));
   });
+  $("#steps-editor").addEventListener("input", onStepInput);
+  $("#steps-editor").addEventListener("change", onStepInput);
+  $("#steps-editor").addEventListener("click", onStepAction);
 
   $("#tag-refresh").addEventListener("click", loadTags);
   $("#tag-filter").addEventListener("input", () => {

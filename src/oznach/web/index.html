@@ -68,19 +68,67 @@
         <div class="panel-head">
           <h2>Pipeline</h2>
           <div class="row">
+            <label class="check"><input type="checkbox" id="pipeline-raw-toggle" /> raw JSON</label>
             <button id="pipeline-reload">Reload</button>
             <button id="pipeline-reset">Reset to defaults</button>
             <button id="pipeline-save" class="primary">Save</button>
           </div>
         </div>
         <p class="hint">
-          Edit the JSON below. Steps run in order for every scene. Available placeholders in prompts:
+          Steps run in order for every scene. Prompt placeholders:
           <code>{captions}</code>, <code>{tag_list}</code>, <code>{max_tags}</code>,
           <code>{media_path}</code>, <code>{scene_index}</code>, <code>{scene_start}</code>,
           <code>{scene_end}</code>, <code>{scene_duration}</code>.
         </p>
-        <textarea id="pipeline-json" spellcheck="false"></textarea>
         <div id="pipeline-output" class="output"></div>
+
+        <div id="pipeline-form">
+          <div class="form-grid">
+            <label>Name <input id="pl-name" type="text" /></label>
+            <label>Version <input id="pl-version" type="number" min="1" /></label>
+            <label class="wide">Notes <textarea id="pl-notes" rows="2"></textarea></label>
+          </div>
+
+          <fieldset class="editor-section">
+            <legend>Scene detection</legend>
+            <div class="form-grid">
+              <label class="check"><input type="checkbox" id="sd-enabled" /> enabled</label>
+              <label>Threshold <input id="sd-threshold" type="number" step="0.01" min="0.01" max="1" /></label>
+              <label>Min scene seconds <input id="sd-min" type="number" step="0.1" min="0" /></label>
+              <label>Max scene seconds <input id="sd-max" type="number" step="0.1" min="0" placeholder="no limit" /></label>
+              <label>Skip start (s) <input id="sd-skip-start" type="number" step="0.1" min="0" /></label>
+              <label>Skip end (s) <input id="sd-skip-end" type="number" step="0.1" min="0" /></label>
+            </div>
+          </fieldset>
+
+          <fieldset class="editor-section">
+            <legend>Default models</legend>
+            <div class="form-grid">
+              <label>Image model <input id="pl-image-model" type="text" placeholder="server default" /></label>
+              <label>Video model <input id="pl-video-model" type="text" placeholder="server default" /></label>
+              <label>Text model <input id="pl-text-model" type="text" placeholder="server default" /></label>
+            </div>
+          </fieldset>
+
+          <div class="editor-section">
+            <div class="panel-head">
+              <h3 class="section-title">Steps</h3>
+              <div class="row">
+                <button type="button" data-add-step="image">+ Image step</button>
+                <button type="button" data-add-step="video">+ Video step</button>
+                <button type="button" data-add-step="tags">+ Tags step</button>
+              </div>
+            </div>
+            <div id="steps-editor" class="steps-editor"></div>
+          </div>
+        </div>
+
+        <div id="pipeline-raw" hidden>
+          <textarea id="pipeline-json" spellcheck="false"></textarea>
+          <div class="row">
+            <button id="pipeline-apply-json">Apply JSON to form</button>
+          </div>
+        </div>
       </div>
     </section>
 

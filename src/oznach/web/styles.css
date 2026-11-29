@@ -252,3 +252,216 @@ textarea {
 .toast.ok { border-color: #23452f; color: var(--ok); }
 .toast.bad { border-color: #4a2a2a; color: var(--danger); }
 @keyframes toast-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* ---------------------------------------------------- pipeline editor */
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px 16px;
+  margin: 12px 0;
+}
+
+.form-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--muted);
+}
+
+.form-grid > label.wide,
+.form-grid > label:has(textarea) {
+  grid-column: 1 / -1;
+}
+
+.form-grid > label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 13px;
+  color: var(--text);
+  align-self: end;
+  padding-bottom: 4px;
+}
+
+.form-grid input,
+.form-grid textarea,
+.form-grid select {
+  width: 100%;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+
+.form-grid textarea {
+  min-height: 70px;
+  resize: vertical;
+}
+
+.editor-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 16px 16px;
+  margin: 16px 0;
+}
+
+.editor-section > legend,
+.editor-section > .panel-head > legend {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--muted);
+  padding: 0 6px;
+}
+
+.steps-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.step-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, .02);
+  padding: 14px;
+}
+
+.step-card.has-error {
+  border-color: #a33;
+  box-shadow: 0 0 0 1px #a33 inset;
+}
+
+.step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.step-head > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--muted);
+}
+
+.step-head > label:first-of-type {
+  flex: 0 0 130px;
+}
+
+.step-head > label:nth-of-type(2) {
+  flex: 1 1 180px;
+}
+
+.step-head input[type="text"] {
+  min-width: 0;
+}
+
+.step-badge {
+  align-self: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  background: #2a3247;
+  color: #b9c6e6;
+}
+
+.step-badge.type-image { background: #243a2c; color: #a8e6b8; }
+.step-badge.type-video { background: #2a2f4a; color: #b6c2ff; }
+.step-badge.type-tags  { background: #3a2f24; color: #f0c99a; }
+
+.step-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.step-actions button {
+  padding: 4px 9px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.step-card > label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 12px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--muted);
+}
+
+.step-card > label textarea {
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+
+.step-card details.advanced {
+  margin-top: 12px;
+  border-top: 1px dashed var(--border);
+  padding-top: 10px;
+}
+
+.step-card details.advanced summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+}
+
+.step-card details.advanced textarea {
+  width: 100%;
+  min-height: 90px;
+  margin-top: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  resize: vertical;
+}
+
+#pipeline-raw textarea {
+  width: 100%;
+  min-height: 520px;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+#pipeline-raw .row {
+  margin-top: 10px;
+}
+
+@media (max-width: 720px) {
+  .step-head > label:first-of-type,
+  .step-head > label:nth-of-type(2) {
+    flex: 1 1 100%;
+  }
+  .step-actions {
+    margin-left: 0;
+  }
+}
+
+.section-title {
+  margin: 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--muted);
+}
+

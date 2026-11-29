@@ -83,7 +83,10 @@ Useful settings:
 ## Pipeline
 
 The pipeline is stored in the database and editable from the CLI, the API or
-the web UI. See `oznach pipeline show` for the default. Three step types exist:
+the web UI. The web UI has a form editor (scene detection, default models,
+per-step prompt/temperature/model settings, drag-free reordering, add/duplicate/
+delete steps) with a raw-JSON escape hatch behind the "raw JSON" toggle. See
+`oznach pipeline show` for the default. Three step types exist:
 
 ```jsonc
 {

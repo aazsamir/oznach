@@ -721,6 +721,9 @@ async function savePipeline() {
     const saved = await api("/api/pipeline", { method: "PUT", body: JSON.stringify(payload) });
     state.pipeline = saved;
     renderPipelineEditor(saved);
+    if ($("#pipeline-raw-toggle").checked) {
+      $("#pipeline-json").value = JSON.stringify(saved, null, 2);
+    }
     $("#pipeline-output").textContent = "saved";
     toast("pipeline saved", "ok");
   } catch (error) {

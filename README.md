@@ -200,10 +200,18 @@ broadcast, so a per-media prompt can feed a per-scene node.
 | `min_scene_seconds` | cuts closer than this are ignored |
 | `max_scene_seconds` | scenes longer than this are split (empty = 2× the target) |
 | `adaptive` | scale the target scene length with the duration (default on) |
-| `target_scene_seconds` | pin the average length instead of deriving it |
+| `adaptive_density` | multiplier on the derived target: `2` halves the scene count, `0.5` doubles it |
+| `target_scene_seconds` | pin the average length instead of deriving it (density is then ignored) |
 
 With `adaptive` on, the target average is `16 * minutes ** 0.4` seconds, clamped
 to 3–90 s: 30 s → 12 s, 1 min → 16 s, 7 min → 35 s, 30 min → 62 s, 1 h → 82 s.
+`adaptive_density` multiplies that (the "scene density" select in the UI):
+
+| duration | sparse (2) | default (1) | dense (0.5) |
+| --- | --- | --- | --- |
+| 1 min | 2 scenes | 4 | 8 |
+| 7 min | 6 | 12 | 24 |
+| 1 h | 40 | 44 | 87 |
 Detected cuts are then merged shortest-first until the scene count fits that
 target, and scenes longer than twice the target are split, so a long static
 take still becomes several captions. In practice: a 7-minute clip lands on

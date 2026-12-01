@@ -618,6 +618,9 @@ class SceneDetection(BaseModel):
     adaptive: bool = True
     #: Explicit average scene length; empty = derived from the duration.
     target_scene_seconds: float | None = Field(default=None, gt=0.0)
+    #: Multiplies the derived target: 2.0 gives half the scenes, 0.5 twice as
+    #: many. Ignored when ``target_scene_seconds`` pins the length.
+    adaptive_density: float = Field(default=1.0, gt=0.1, le=5.0)
 
     def target_seconds(self, duration: float) -> float | None:
         """Desired average scene length, or None to leave the cuts alone.
@@ -625,7 +628,8 @@ class SceneDetection(BaseModel):
         Short clips are cheap to over-segment (a 40-second video with four
         scenes hides most of what happens in it), while a one-hour video with
         the same density would produce hundreds of scenes and hundreds of model
-        calls. The curve grows sub-linearly: ``16 * minutes ** 0.4``.
+        calls. The curve grows sub-linearly: ``16 * minutes ** 0.4``, scaled by
+        ``adaptive_density``.
         """
 
         if self.target_scene_seconds:
@@ -633,9 +637,10 @@ class SceneDetection(BaseModel):
         if not self.adaptive or duration <= 0:
             return None
         minutes = max(duration, 1.0) / 60.0
+        target = ADAPTIVE_BASE_SECONDS * minutes**ADAPTIVE_EXPONENT
         return min(
             ADAPTIVE_MAX_SECONDS,
-            max(ADAPTIVE_MIN_SECONDS, ADAPTIVE_BASE_SECONDS * minutes**ADAPTIVE_EXPONENT),
+            max(ADAPTIVE_MIN_SECONDS, target * self.adaptive_density),
         )
 
 

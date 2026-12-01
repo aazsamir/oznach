@@ -231,3 +231,15 @@ def test_detect_scenes_respects_the_target_length(video_file: Path):
     assert len(spans) == 1
     assert spans[0][0] == 0.0
     assert spans[0][1] == pytest.approx(3.0, abs=0.2)
+
+
+def test_adaptive_density_scales_the_target():
+    default = SceneDetection()
+    sparse = SceneDetection(adaptive_density=2.0)
+    dense = SceneDetection(adaptive_density=0.5)
+    assert sparse.target_seconds(7 * 60) == pytest.approx(default.target_seconds(420) * 2, rel=0.01)
+    assert dense.target_seconds(7 * 60) == pytest.approx(default.target_seconds(420) / 2, rel=0.01)
+    # density does not escape the clamp, and a pinned target ignores it
+    assert SceneDetection(adaptive_density=5.0).target_seconds(3600) == pytest.approx(90.0)
+    pinned = SceneDetection(adaptive_density=2.0, target_scene_seconds=20)
+    assert pinned.target_seconds(420) == 20

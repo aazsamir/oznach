@@ -160,7 +160,7 @@
           </div>
 
           <details class="editor-section" id="graph-pipeline-settings">
-            <summary>Pipeline settings</summary>
+            <summary>Pipeline settings — scene detection, prompts, models</summary>
             <div class="form-grid">
               <label>Name <input id="pl-name" type="text" /></label>
               <label>Version <input id="pl-version" type="number" min="1" /></label>
@@ -178,6 +178,15 @@
               <label class="check" title="short clips get shorter scenes than long ones">
                 <input type="checkbox" id="sd-adaptive" /> adaptive scene length
               </label>
+              <label>Scene density
+                <select id="sd-density">
+                  <option value="2">sparse — half the scenes</option>
+                  <option value="1.4">fewer scenes</option>
+                  <option value="1">default (balanced)</option>
+                  <option value="0.7">more scenes</option>
+                  <option value="0.5">dense — twice the scenes</option>
+                </select>
+              </label>
               <label>Target scene seconds
                 <input id="sd-target" type="number" step="0.5" min="0.5" placeholder="derived from duration" />
               </label>
@@ -185,10 +194,13 @@
             <p class="hint">
               With adaptive on, the target average scene length grows with the
               media: about 12 s for 30 seconds, 16 s for a minute, 35 s for
-              seven minutes, 82 s for an hour. Cuts that would make a scene shorter than the target are
-              merged shortest-first, and scenes longer than twice the target are
-              split. Leave the target empty to derive it; set it to pin one
-              length for every video.
+              seven minutes, 82 s for an hour. Scene density multiplies that
+              target, so "sparse" halves the scene count and "dense" doubles it
+              while keeping the duration-aware curve. Cuts that would make a
+              scene shorter than the target are merged shortest-first, and
+              scenes longer than twice the target are split. Leave the target
+              empty to derive it; set it to pin one length for every video
+              (density is then ignored).
             </p>
 
             <h3 class="section-title">Defaults for every model call</h3>

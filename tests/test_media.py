@@ -183,15 +183,17 @@ def test_extract_single_frame(video_file: Path, tmp_path: Path):
 
 def test_target_scene_seconds_scales_with_duration():
     detection = SceneDetection()
-    assert detection.target_seconds(60) == pytest.approx(8.0, abs=0.1)
-    assert detection.target_seconds(7 * 60) == pytest.approx(17.4, abs=0.5)
-    assert detection.target_seconds(60 * 60) == pytest.approx(41.2, abs=0.5)
-    # A two-hour film keeps ~1-minute scenes; the ceiling stops a very long
-    # stream from producing multi-minute ones, and a 5 s clip does not get
-    # sub-second scenes.
-    assert detection.target_seconds(2 * 3600) == pytest.approx(54.3, abs=0.5)
-    assert detection.target_seconds(8 * 3600) == pytest.approx(90.0)
-    assert detection.target_seconds(5) == pytest.approx(3.0)
+    assert detection.target_seconds(30) == pytest.approx(12.1, abs=0.2)
+    assert detection.target_seconds(60) == pytest.approx(16.0, abs=0.1)
+    assert detection.target_seconds(7 * 60) == pytest.approx(34.7, abs=0.5)
+    assert detection.target_seconds(60 * 60) == pytest.approx(82.4, abs=0.5)
+    # The ceiling stops a very long stream from producing multi-minute scenes,
+    # and a 5 s clip does not get sub-second ones.
+    assert detection.target_seconds(2 * 3600) == pytest.approx(90.0)
+    # A 5 s clip is one scene; the floor keeps sub-second clips from asking for
+    # scenes shorter than the detector can resolve.
+    assert detection.target_seconds(5) == pytest.approx(5.9, abs=0.1)
+    assert detection.target_seconds(1) >= 3.0
 
 
 def test_target_scene_seconds_can_be_overridden_or_disabled():

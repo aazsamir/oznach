@@ -17,8 +17,8 @@ multimodal GGUF model served by `llama-server` works.
   button.
 - **JSON API** (FastAPI) and a **CLI** (`oznach`) over the same engine.
 - **Scene detection** for videos with ffmpeg: an adaptive target scene length
-  (a minute gets ~8 s scenes, an hour ~41 s) so one setting fits a 30-second
-  clip and a two-hour film, with min/max overrides.
+  (30 seconds get ~12 s scenes, a minute ~16 s, an hour ~82 s) so one setting
+  fits a 30-second clip and a two-hour film, with min/max overrides.
 - **Graph pipeline** — connect nodes on a canvas (litegraph); a node's level
   (per run / per media / per scene) is derived from its wiring, and the
   `combine` node lets a prompt work on every scene's captions at once.
@@ -202,11 +202,12 @@ broadcast, so a per-media prompt can feed a per-scene node.
 | `adaptive` | scale the target scene length with the duration (default on) |
 | `target_scene_seconds` | pin the average length instead of deriving it |
 
-With `adaptive` on, the target average is `8 * minutes ** 0.4` seconds, clamped
-to 3–90 s: 30 s → 5 s, 1 min → 8 s, 7 min → 17 s, 30 min → 31 s, 1 h → 41 s.
+With `adaptive` on, the target average is `16 * minutes ** 0.4` seconds, clamped
+to 3–90 s: 30 s → 12 s, 1 min → 16 s, 7 min → 35 s, 30 min → 62 s, 1 h → 82 s.
 Detected cuts are then merged shortest-first until the scene count fits that
 target, and scenes longer than twice the target are split, so a long static
-take still becomes several captions. `adaptive: false` restores the old
+take still becomes several captions. In practice: a 7-minute clip lands on
+~12 scenes averaging 35 s. `adaptive: false` restores the old
 behaviour (only `min_scene_seconds` / `max_scene_seconds` apply).
 
 Re-detecting scenes (`oznach prepare --force`, or the media page button)

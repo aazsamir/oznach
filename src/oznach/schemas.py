@@ -593,9 +593,10 @@ class Edge(BaseModel):
 
 
 #: Average scene length that adaptive detection aims for, in seconds, as a
-#: function of the media duration: ``BASE * (minutes ** EXPONENT)``. A 1-minute
-#: clip lands on ~8 s per scene, a 7-minute one on ~17 s, an hour on ~41 s.
-ADAPTIVE_BASE_SECONDS = 8.0
+#: function of the media duration: ``BASE * (minutes ** EXPONENT)``. A 30-second
+#: clip lands on ~12 s per scene, a minute on 16 s, seven minutes on ~35 s, an
+#: hour on ~82 s.
+ADAPTIVE_BASE_SECONDS = 16.0
 ADAPTIVE_EXPONENT = 0.4
 ADAPTIVE_MIN_SECONDS = 3.0
 ADAPTIVE_MAX_SECONDS = 90.0
@@ -624,7 +625,7 @@ class SceneDetection(BaseModel):
         Short clips are cheap to over-segment (a 40-second video with four
         scenes hides most of what happens in it), while a one-hour video with
         the same density would produce hundreds of scenes and hundreds of model
-        calls. The curve grows sub-linearly: ``8 * minutes ** 0.4``.
+        calls. The curve grows sub-linearly: ``16 * minutes ** 0.4``.
         """
 
         if self.target_scene_seconds:

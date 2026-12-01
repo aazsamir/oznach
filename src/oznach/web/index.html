@@ -15,11 +15,11 @@
       <span class="tagline">local AI captioning</span>
     </div>
     <nav>
-      <button data-view="dashboard" class="active">Dashboard</button>
-      <button data-view="pipeline">Pipeline</button>
-      <button data-view="tags">Tags</button>
-      <button data-view="jobs">Jobs</button>
-      <button data-view="export">Export</button>
+      <a data-view="dashboard" href="#/dashboard" class="active">Dashboard</a>
+      <a data-view="pipeline" href="#/pipeline">Pipeline</a>
+      <a data-view="tags" href="#/tags">Tags</a>
+      <a data-view="jobs" href="#/jobs">Jobs</a>
+      <a data-view="export" href="#/export">Export</a>
     </nav>
     <div class="status" id="conn-status">connecting…</div>
   </header>
@@ -300,7 +300,7 @@
         <div class="panel-head">
           <h2 id="media-title">Media</h2>
           <div class="row">
-            <button id="media-back">Back</button>
+            <a id="media-back" class="button" href="#/dashboard">Back</a>
             <button id="media-prepare">Re-detect scenes</button>
             <button id="media-recaption" title="runs every node for this media item, including the per-media branch (title, description, whole-video tags)">Re-run whole media</button>
             <button id="media-caption-stop" class="danger" hidden>Stop</button>

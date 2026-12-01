@@ -177,8 +177,8 @@ function showView(name) {
   $$(".view").forEach((view) => view.classList.remove("active"));
   const target = $(`#view-${name}`);
   if (target) target.classList.add("active");
-  $$("nav button").forEach((button) => {
-    button.classList.toggle("active", button.dataset.view === name);
+  $$("nav a").forEach((link) => {
+    link.classList.toggle("active", link.dataset.view === name);
   });
 }
 
@@ -277,21 +277,16 @@ function mediaRow(item) {
     checked,
     title: "select for bulk re-caption",
   });
-  checkbox.addEventListener("click", (event) => event.stopPropagation());
   checkbox.addEventListener("change", () => {
     if (checkbox.checked) state.selected.add(item.id);
     else state.selected.delete(item.id);
     paintSelection();
   });
-  return el(
-    "div",
-    {
-      class: `media-row${checked ? " selected" : ""}`,
-      onclick: () => {
-        location.hash = `#/media/${item.id}`;
-      },
-    },
-    checkbox,
+  // The checkbox stays outside the link: a control inside an anchor is a
+  // browser-dependent mess, and ticking a row should never navigate.
+  const open = el(
+    "a",
+    { class: "media-open", href: `#/media/${item.id}`, draggable: "false" },
     el("img", { class: "thumb", src: mediaThumb(item), loading: "lazy", alt: "" }),
     el(
       "div",
@@ -306,6 +301,12 @@ function mediaRow(item) {
       )
     ),
     el("span", { class: `badge ${item.status}` }, item.status)
+  );
+  return el(
+    "div",
+    { class: `media-row${checked ? " selected" : ""}` },
+    checkbox,
+    open
   );
 }
 
@@ -2130,11 +2131,8 @@ function connectEvents() {
 
 /* --------------------------------------------------------------- binding */
 function bind() {
-  $$("nav button").forEach((button) => {
-    button.addEventListener("click", () => {
-      location.hash = `#/${button.dataset.view}`;
-    });
-  });
+  // Navigation is plain hash links: the browser handles clicks, middle-clicks
+  // and "open in new tab", and `hashchange` does the routing.
   window.addEventListener("hashchange", route);
 
   $("#ingest-form").addEventListener("submit", async (event) => {
@@ -2230,9 +2228,6 @@ function bind() {
     if (state.bulkJob) cancelJob(state.bulkJob.id);
   });
 
-  $("#media-back").addEventListener("click", () => {
-    location.hash = "#/dashboard";
-  });
   $("#media-recaption").addEventListener("click", () => {
     if (state.detail) startMediaCaption(state.detail.id);
   });

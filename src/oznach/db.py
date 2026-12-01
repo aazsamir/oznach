@@ -415,7 +415,9 @@ class Database:
             return defaults.default_pipeline()
 
     def set_pipeline(self, pipeline: Pipeline) -> None:
-        self.set_meta("pipeline", pipeline.model_dump_json())
+        # By alias: one canonical JSON shape ("from"/"to") for the database, the
+        # API, `pipeline export` and the files `pipeline import` accepts.
+        self.set_meta("pipeline", pipeline.model_dump_json(by_alias=True))
 
     def reset_pipeline(self) -> Pipeline:
         pipeline = defaults.default_pipeline()

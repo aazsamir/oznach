@@ -309,10 +309,13 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
     db = Database(settings.resolved_db_path)
     try:
         if args.action == "show":
-            _print(db.get_pipeline().model_dump(mode="json"), True)
+            _print(db.get_pipeline().model_dump(mode="json", by_alias=True), True)
         elif args.action == "export":
             target = Path(args.out)
-            target.write_text(db.get_pipeline().model_dump_json(indent=2) + "\n", encoding="utf-8")
+            target.write_text(
+                db.get_pipeline().model_dump_json(indent=2, by_alias=True) + "\n",
+                encoding="utf-8",
+            )
             print(f"wrote {target}")
         elif args.action == "import":
             pipeline = _load_pipeline_file(Path(args.file))

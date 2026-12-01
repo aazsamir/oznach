@@ -231,3 +231,44 @@ async def test_cancel_unknown_job(tmp_path: Path):
     assert await manager.cancel(9999) is False
     await manager.shutdown()
     db.close()
+
+
+@requires_ffmpeg
+async def test_scene_caption_job_finishes_its_own_progress(tmp_path: Path, image_file: Path):
+    """A per-scene job reports 100%: media-level nodes are not part of it."""
+
+    settings, db = _setup(tmp_path)
+    client = FakeClient()
+    manager = JobManager(db, settings, runner_factory=_factory(client))
+    runner = GraphRunner(db, settings, client=client)
+    item = runner.ingest([image_file])[0]
+    runner.prepare_media(item.id)
+    scene = db.list_scenes(item.id)[0]
+    # add a media-level branch that a single-scene run must ignore
+    pipeline = db.get_pipeline()
+    doc = pipeline.model_dump(mode="json")
+    doc["nodes"] += [
+        {"id": "block", "type": "combine"},
+        {"id": "title_prompt", "type": "template", "template": "title: {a}"},
+        {"id": "title", "type": "prompt"},
+        {"id": "store_title", "type": "store_field", "field": "title"},
+    ]
+    doc["edges"] += [
+        {"from": "describe", "from_port": "text", "to": "block", "to_port": "items"},
+        {"from": "block", "from_port": "text", "to": "title_prompt", "to_port": "a"},
+        {"from": "title_prompt", "from_port": "text", "to": "title", "to_port": "prompt"},
+        {"from": "title", "from_port": "text", "to": "store_title", "to_port": "value"},
+    ]
+    from oznach.schemas import Pipeline
+
+    db.set_pipeline(Pipeline.model_validate(doc))
+
+    job = await manager.submit(JobKind.CAPTION, {"scene_id": scene.id, "force": True})
+    finished = await manager.wait(job.id)
+    assert finished.status is JobStatus.DONE
+    assert finished.total > 0
+    assert finished.done == finished.total, (finished.done, finished.total)
+    # and the media-level branch really was left alone
+    assert db.get_media(item.id).title is None
+    await manager.shutdown()
+    db.close()

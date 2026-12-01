@@ -890,3 +890,28 @@ def test_reply_prefix_can_be_disabled_per_node(tmp_path: Path):
     pipeline = Pipeline(reply_prefix="Result:", nodes=[keeps, drops])
     assert runner.reply_prefix(pipeline, keeps) == "Result:"
     assert runner.reply_prefix(pipeline, drops) is None
+
+
+def test_plan_units_can_ignore_the_media_branch():
+    """A single-scene run never touches media-level nodes, so it must not count them."""
+
+    pipeline = Pipeline(
+        nodes=[
+            LiteralNode(id="prompt", text="x"),
+            ImageNode(id="describe"),
+            CombineNode(id="block"),
+            PromptNode(id="title"),
+        ],
+        edges=[
+            E("prompt", "describe"),
+            E("describe", "block", to_port="items"),
+            E("block", "title", to_port="prompt"),
+        ],
+    )
+    scenes = [type("S", (), {"id": index})() for index in range(2)]  # type: ignore[misc]
+    everything = plan_units(pipeline, scenes)  # type: ignore[arg-type]
+    single = plan_units(pipeline, scenes[:1], scene_only=True)  # type: ignore[arg-type]
+    # whole graph: prompt + 2 scenes * describe + block + title
+    assert everything == 1 + 2 + 1 + 1
+    # one scene: `describe` plus the literal it reads, nothing media-level
+    assert single == 1 + 1

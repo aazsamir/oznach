@@ -236,22 +236,47 @@ def parse_tags(
 
 
 def plan_units(
-    pipeline: Pipeline, scenes: Sequence[Scene], options: RunOptions | None = None
+    pipeline: Pipeline,
+    scenes: Sequence[Scene],
+    options: RunOptions | None = None,
+    *,
+    scene_only: bool = False,
 ) -> int:
     """How many node evaluations a run over ``scenes`` will attempt.
 
-    Used to set a job's ``total`` before a step runs, so progress bars move
-    from the first request instead of jumping when the run ends.
+    Used to set a job's ``total`` before a step runs, so progress bars move from
+    the first request instead of jumping at the end. ``scene_only`` mirrors a
+    single-scene run: the media-level branch is skipped there, while the
+    run-level nodes the scene nodes read are still evaluated (once).
     """
 
     options = options or RunOptions()
     levels = pipeline.levels()
-    total = 0
-    for node in pipeline.enabled_nodes:
-        if options.node_ids is not None and node.id not in options.node_ids:
-            continue
-        level = levels[node.id]
-        total += len(scenes) if level is NodeLevel.scene else 1
+    wanted = [
+        node
+        for node in pipeline.enabled_nodes
+        if options.node_ids is None or node.id in options.node_ids
+    ]
+    if not scene_only:
+        return sum(
+            len(scenes) if levels[node.id] is NodeLevel.scene else 1 for node in wanted
+        )
+
+    scene_nodes = [node for node in wanted if levels[node.id] is NodeLevel.scene]
+    total = len(scene_nodes) * len(scenes)
+    # Everything upstream of a scene node is evaluated too (run-level sources).
+    upstream: set[str] = set()
+    pending = [node.id for node in scene_nodes]
+    while pending:
+        for edge in pipeline.edges_to(pending.pop()):
+            if edge.source not in upstream:
+                upstream.add(edge.source)
+                pending.append(edge.source)
+    total += sum(
+        1
+        for node in wanted
+        if node.id in upstream and levels[node.id] is not NodeLevel.scene
+    )
     return total
 
 

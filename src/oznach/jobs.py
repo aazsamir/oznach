@@ -202,7 +202,11 @@ class JobManager:
             item = self.db.get_media(scene.media_id)
             if item is None:
                 raise ValueError(f"media {scene.media_id} not found")
-            self.db.update_job(job.id, total=plan_units(pipeline, [scene], options))
+            # A single-scene run is scene-scoped: the media-level branch is not
+            # part of it, so it must not be part of the progress total either.
+            self.db.update_job(
+                job.id, total=plan_units(pipeline, [scene], options, scene_only=True)
+            )
             restore = self._watch(runner, job, [scene])
             try:
                 stats = await runner.run_scene(item, scene, pipeline, options=options)

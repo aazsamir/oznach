@@ -125,3 +125,54 @@ def video_file(tmp_path: Path) -> Path:
         capture_output=True,
     )
     return path
+
+
+def user_text(messages: list[dict]) -> str:
+    """The text parts of the user message (image parts are ignored)."""
+
+    for message in reversed(messages):
+        if message["role"] != "user":
+            continue
+        content = message["content"]
+        if isinstance(content, str):
+            return content
+        return "\n".join(
+            part.get("text", "") for part in content if part.get("type") == "text"
+        )
+    return ""
+
+
+class RouterClient:
+    """Answers by matching the prompt against keyword → text rules.
+
+    Order matters: the first matching rule wins, and anything unmatched falls
+    back to ``default``. Handy when a graph fires several calls concurrently and
+    a fixed response list would be flaky.
+    """
+
+    def __init__(
+        self,
+        rules: list[tuple[str, str]] | None = None,
+        *,
+        default: str = "a detailed caption",
+        finish_reason: str = "stop",
+    ) -> None:
+        self.rules = rules or []
+        self.default = default
+        self.finish_reason = finish_reason
+        self.calls: list[dict] = []
+
+    async def chat(self, messages, **kwargs):
+        text = user_text(messages)
+        self.calls.append({"messages": messages, "prompt": text, **kwargs})
+        for needle, response in self.rules:
+            if needle in text:
+                return ChatResult(
+                    text=response, model="fake-model", finish_reason=self.finish_reason
+                )
+        return ChatResult(text=self.default, model="fake-model", finish_reason=self.finish_reason)
+
+
+@pytest.fixture()
+def router_client() -> RouterClient:
+    return RouterClient()

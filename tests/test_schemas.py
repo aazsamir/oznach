@@ -5,64 +5,164 @@ from pydantic import ValidationError
 
 from oznach.defaults import default_pipeline
 from oznach.schemas import (
-    ImageCaptionStep,
+    CombineNode,
+    Edge,
+    ImageNode,
+    LiteralNode,
+    NodeLevel,
     Pipeline,
+    PromptNode,
     SceneDetection,
-    TagStep,
+    TagsNode,
     TagUpsert,
-    VideoCaptionStep,
+    TemplateNode,
+    VideoNode,
     canonical_hash,
-    step_cache_key,
+    node_cache_key,
 )
+
+
+def edge(source: str, target: str, *, to_port: str = "prompt", from_port: str = "text") -> Edge:
+    return Edge(**{"from": source, "from_port": from_port, "to": target, "to_port": to_port})
 
 
 def test_default_pipeline_is_valid():
     pipeline = default_pipeline()
     assert pipeline.name == "default"
-    assert pipeline.steps
-    assert pipeline.caption_steps()
-    assert pipeline.tag_steps()
+    assert pipeline.nodes and pipeline.edges
+    levels = pipeline.levels()
+    assert levels["describe"] is NodeLevel.scene
+    assert levels["prompt_describe"] is NodeLevel.run
+    assert levels["media_captions"] is NodeLevel.media
+    assert [node.id for node in pipeline.sink_nodes()] == ["store_tags"]
 
 
-def test_duplicate_step_ids_rejected():
+def test_duplicate_node_ids_rejected():
     with pytest.raises(ValidationError):
         Pipeline(
-            steps=[
-                ImageCaptionStep(id="a", prompt="x"),
-                ImageCaptionStep(id="a", prompt="y"),
+            nodes=[
+                LiteralNode(id="a", text="x"),
+                LiteralNode(id="a", text="y"),
             ]
         )
 
 
-def test_invalid_step_id_rejected():
+def test_invalid_node_id_rejected():
     with pytest.raises(ValidationError):
-        ImageCaptionStep(id="Bad Id", prompt="x")
+        LiteralNode(id="Bad Id", text="x")
 
 
-def test_step_lookup():
-    pipeline = Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")])
-    assert pipeline.step("describe").id == "describe"
+def test_node_lookup():
+    pipeline = Pipeline(nodes=[LiteralNode(id="a", text="x")])
+    assert pipeline.node("a").id == "a"
+    assert pipeline.find("missing") is None
     with pytest.raises(KeyError):
-        pipeline.step("missing")
+        pipeline.node("missing")
 
 
-def test_enabled_and_disabled_steps():
+def test_disabled_nodes_are_not_enabled():
     pipeline = Pipeline(
-        steps=[
-            ImageCaptionStep(id="a", prompt="x"),
-            ImageCaptionStep(id="b", prompt="y", enabled=False),
+        nodes=[
+            LiteralNode(id="a", text="x"),
+            LiteralNode(id="b", text="y", enabled=False),
         ]
     )
-    assert [step.id for step in pipeline.enabled_steps] == ["a"]
+    assert [node.id for node in pipeline.enabled_nodes] == ["a"]
 
 
-def test_step_cache_key_ignores_cosmetic_fields():
-    base = ImageCaptionStep(id="a", prompt="x")
-    renamed = base.model_copy(update={"name": "renamed", "enabled": False})
-    assert step_cache_key(base, "m") == step_cache_key(renamed, "m")
-    changed = base.model_copy(update={"prompt": "different"})
-    assert step_cache_key(base, "m") != step_cache_key(changed, "m")
-    assert step_cache_key(base, "m") != step_cache_key(base, "other-model")
+def test_levels_come_from_the_inputs():
+    pipeline = Pipeline(
+        nodes=[
+            LiteralNode(id="text", text="describe this"),
+            ImageNode(id="cap"),
+            PromptNode(id="summary"),
+            TemplateNode(id="tpl", template="{a}"),
+            CombineNode(id="block"),
+            TemplateNode(id="block_prompt", template="summarise {a}"),
+        ],
+        edges=[
+            edge("text", "cap"),
+            edge("cap", "tpl", to_port="a"),
+            edge("tpl", "block", to_port="items"),
+            edge("block", "block_prompt", to_port="a"),
+            edge("block_prompt", "summary"),
+        ],
+    )
+    levels = pipeline.levels()
+    assert levels["text"] is NodeLevel.run
+    assert levels["cap"] is NodeLevel.scene
+    assert levels["tpl"] is NodeLevel.scene
+    assert levels["block"] is NodeLevel.media
+    assert levels["block_prompt"] is NodeLevel.media
+    assert levels["summary"] is NodeLevel.media
+
+
+def test_a_scene_value_cannot_drive_a_media_node():
+    pipeline = Pipeline(
+        nodes=[ImageNode(id="cap"), TemplateNode(id="tpl", template="{a}")],
+        edges=[edge("cap", "tpl", to_port="a")],
+    )
+    # template tolerates every level, so it is scene-level rather than an error
+    assert pipeline.levels()["tpl"] is NodeLevel.scene
+
+    with pytest.raises(ValidationError):
+        Pipeline(
+            nodes=[
+                ImageNode(id="cap"),
+                CombineNode(id="block2"),
+                TemplateNode(id="tpl2", template="{a}"),
+            ],
+            edges=[
+                edge("cap", "tpl2", to_port="a"),
+                # combine is media-only, so a scene-level input is fine...
+                edge("tpl2", "block2", to_port="items"),
+                # ...but an image node cannot run per media item
+                edge("block2", "cap"),
+            ],
+        )
+
+
+def test_aggregator_port_requires_scene_input():
+    with pytest.raises(ValidationError):
+        Pipeline(
+            nodes=[LiteralNode(id="text", text="x"), CombineNode(id="block")],
+            edges=[edge("text", "block", to_port="items")],
+        )
+
+
+def test_cycles_are_rejected():
+    with pytest.raises(ValidationError):
+        Pipeline(
+            nodes=[TemplateNode(id="a", template="{a}"), TemplateNode(id="b", template="{b}")],
+            edges=[edge("a", "b", to_port="a"), edge("b", "a", to_port="a")],
+        )
+
+
+def test_type_mismatch_is_rejected():
+    with pytest.raises(ValidationError):
+        Pipeline(
+            nodes=[TagsNode(id="tags"), TemplateNode(id="tpl", template="{a}")],
+            edges=[edge("tags", "tpl", to_port="a", from_port="tags")],
+        )
+
+
+def test_unknown_port_is_rejected():
+    with pytest.raises(ValidationError):
+        Pipeline(
+            nodes=[LiteralNode(id="text", text="x"), ImageNode(id="cap")],
+            edges=[edge("text", "cap", to_port="nope")],
+        )
+
+
+def test_node_cache_key_ignores_cosmetic_fields():
+    base = ImageNode(id="a")
+    renamed = base.model_copy(update={"name": "renamed", "enabled": False, "pos": (10.0, 10.0)})
+    assert node_cache_key(base, "m") == node_cache_key(renamed, "m")
+    warmer = base.model_copy(update={"temperature": 1.0})
+    assert node_cache_key(base, "m") != node_cache_key(warmer, "m")
+    assert node_cache_key(base, "m") != node_cache_key(base, "other-model")
+    assert node_cache_key(base, "m", rendered="hi") != node_cache_key(base, "m", rendered="bye")
+    assert node_cache_key(base, "m", inputs=["a:1"]) != node_cache_key(base, "m", inputs=["a:2"])
 
 
 def test_canonical_hash_is_stable():
@@ -87,15 +187,13 @@ def test_scene_detection_bounds():
         SceneDetection(threshold=1.5)
 
 
-def test_video_step_defaults():
-    step = VideoCaptionStep(id="v", prompt="x")
-    assert step.max_clip_seconds > 0
-    assert step.max_frames >= 1
-
-
-def test_tag_step_limits():
-    step = TagStep(id="t", prompt="x", max_tags=5)
-    assert step.max_tags == 5
+def test_node_defaults():
+    video = VideoNode(id="v")
+    assert video.max_clip_seconds > 0
+    assert video.max_frames == 4
+    assert video.extra_body is None
+    assert TagsNode(id="t", max_tags=5).max_tags == 5
+    assert ImageNode(id="i").frame_position == 0.5
 
 
 def test_pipeline_roundtrip_json():
@@ -106,13 +204,36 @@ def test_pipeline_roundtrip_json():
 
 def test_pipeline_rejects_unknown_fields():
     with pytest.raises(ValidationError):
-        Pipeline.model_validate({"steps": [{"id": "a", "prompt": "x", "type": "image"}], "nope": 1})
+        Pipeline.model_validate({"nodes": [{"id": "a", "type": "literal", "text": "x"}], "nope": 1})
 
 
-def test_extra_body_defaults_to_none():
-    step = ImageCaptionStep(id="a", prompt="x")
-    assert step.extra_body is None
+def test_widget_defaults_match_model_defaults():
+    """The editor's palette and the models must agree, or the UI lies."""
 
+    from oznach.schemas import NODE_TYPE_MAP, StoreFieldNode, StoreTagsNode
 
-def test_video_step_default_frame_count():
-    assert VideoCaptionStep(id="v", prompt="x").max_frames == 4
+    classes = {
+        "literal": LiteralNode,
+        "template": TemplateNode,
+        "prompt": PromptNode,
+        "image": ImageNode,
+        "video": VideoNode,
+        "tags": TagsNode,
+        "combine": CombineNode,
+        "store_tags": StoreTagsNode,
+        "store_field": StoreFieldNode,
+    }
+    assert set(classes) == set(NODE_TYPE_MAP)
+    for type_name, cls in classes.items():
+        spec = NODE_TYPE_MAP[type_name]
+        instance = cls(id="x")
+        for widget in spec.widgets:
+            if widget.default is None:
+                continue
+            assert getattr(instance, widget.name) == widget.default, (
+                f"{type_name}.{widget.name}"
+            )
+        # every field except the graph bookkeeping is editable in the panel
+        widget_names = {widget.name for widget in spec.widgets}
+        model_fields = set(cls.model_fields) - {"id", "name", "enabled", "pos", "type"}
+        assert model_fields <= widget_names, f"{type_name} has hidden fields"

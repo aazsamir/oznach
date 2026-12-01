@@ -4,29 +4,49 @@ import json
 
 from oznach.db import Database
 from oznach.schemas import (
-    ImageCaptionStep,
     JobKind,
     JobStatus,
+    LiteralNode,
     MediaKind,
     MediaStatus,
+    NodeLevel,
+    OutputKind,
     Pipeline,
     SceneStatus,
     TagUpsert,
 )
 
 
+def add_output(db: Database, media_id: int, scene_id: int | None, **kwargs):
+    """Shorthand for ``upsert_output`` with the boring fields filled in."""
+
+    payload = {
+        "scope": NodeLevel.scene if scene_id is not None else NodeLevel.media,
+        "media_id": media_id,
+        "scene_id": scene_id,
+        "node_id": "describe",
+        "node_name": "Describe",
+        "node_type": "image",
+        "kind": OutputKind.CAPTION,
+        "node_hash": "h",
+        "text": "hello",
+        **kwargs,
+    }
+    return db.upsert_output(**payload)
+
+
 def test_seed_installs_pipeline_and_tags(db: Database):
-    assert db.get_pipeline().steps
+    assert db.get_pipeline().nodes
     assert len(db.list_tags()) > 20
     assert db.get_meta("tags_seeded") == "1"
 
 
 def test_pipeline_roundtrip(db: Database):
-    pipeline = Pipeline(steps=[ImageCaptionStep(id="only", prompt="describe")])
+    pipeline = Pipeline(nodes=[LiteralNode(id="only", text="describe")])
     db.set_pipeline(pipeline)
-    assert db.get_pipeline().steps[0].id == "only"
+    assert db.get_pipeline().nodes[0].id == "only"
     reset = db.reset_pipeline()
-    assert reset.steps[0].id != "only"
+    assert reset.nodes[0].id != "only"
 
 
 def test_media_upsert_and_lookup(db: Database):
@@ -51,51 +71,60 @@ def test_media_listing_and_counts(db: Database):
     assert db.count_media(MediaStatus.DONE) == 1
 
 
-def test_scenes_replace_and_caption_counts(db: Database):
+def test_scenes_replace_and_output_counts(db: Database):
     item, _ = db.upsert_media("/tmp/a.mp4", MediaKind.VIDEO)
     scenes = db.replace_scenes(item.id, [(0.0, 1.0), (1.0, 2.5)])
     assert len(scenes) == 2
     assert scenes[1].start == 1.0
-    db.upsert_caption(
-        scenes[0].id,
-        step_id="describe",
-        step_name="Describe",
-        step_hash="h1",
-        method="image",
-        prompt="p",
-        model="m",
-        text="hello",
-        usage={"total_tokens": 3},
-        latency_ms=12,
+    add_output(db, item.id, scenes[0].id, usage={"total_tokens": 3}, latency_ms=12)
+    scene_outputs = db.list_outputs(scene_id=scenes[0].id)
+    assert len(scene_outputs) == 1
+    assert scene_outputs[0].usage == {"total_tokens": 3}
+    assert (
+        db.get_output(
+            scope=NodeLevel.scene,
+            media_id=item.id,
+            scene_id=scenes[0].id,
+            node_id="describe",
+            node_hash="h",
+        )
+        is not None
     )
-    captions = db.get_captions(scenes[0].id)
-    assert len(captions) == 1
-    assert captions[0].usage == {"total_tokens": 3}
-    assert db.get_caption(scenes[0].id, "describe", "h1") is not None
     assert db.count_captions(item.id) == 1
     detail = db.get_media_detail(item.id)
     assert detail.scene_count == 2
     assert detail.caption_count == 1
-    assert detail.scenes[0].captions[0].text == "hello"
+    assert detail.scenes[0].outputs[0].text == "hello"
 
 
-def test_caption_upsert_is_idempotent(db: Database):
+def test_media_scope_outputs_do_not_leak_into_scenes(db: Database):
+    item, _ = db.upsert_media("/tmp/a.mp4", MediaKind.VIDEO)
+    scenes = db.replace_scenes(item.id, [(0.0, 1.0)])
+    add_output(db, item.id, None, node_id="title", text="A title")
+    detail = db.get_media_detail(item.id)
+    assert [output.text for output in detail.outputs] == ["A title"]
+    assert detail.scenes[0].outputs == []
+    assert db.count_captions(item.id) == 1
+    assert (
+        db.get_output(
+            scope=NodeLevel.scene,
+            media_id=item.id,
+            scene_id=scenes[0].id,
+            node_id="title",
+            node_hash="h",
+        )
+        is None
+    )
+
+
+def test_output_upsert_is_idempotent(db: Database):
     item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
     scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
-    kwargs = dict(
-        step_id="s",
-        step_name="S",
-        step_hash="h",
-        method="image",
-        prompt="p",
-        model="m",
-        text="first",
-    )
-    db.upsert_caption(scene.id, **kwargs)
-    db.upsert_caption(scene.id, **{**kwargs, "text": "second"})
-    captions = db.get_captions(scene.id)
-    assert len(captions) == 1
-    assert captions[0].text == "second"
+    add_output(db, item.id, scene.id, text="first")
+    add_output(db, item.id, scene.id, text="second")
+    outputs = db.list_outputs(scene_id=scene.id)
+    assert len(outputs) == 1
+    assert outputs[0].text == "second"
 
 
 def test_tags_crud(db: Database):
@@ -138,6 +167,26 @@ def test_scene_tags_allow_new(db: Database):
     assert "unknown_tag" not in [t.tag.name for t in db.get_scene_tags(scene.id)]
 
 
+def test_media_fields(db: Database):
+    item, _ = db.upsert_media("/tmp/a.mp4", MediaKind.VIDEO)
+    db.set_media_field(item.id, "title", "A title")
+    db.set_media_field(item.id, "description", "A description")
+    refreshed = db.get_media(item.id)
+    assert refreshed.title == "A title"
+    assert refreshed.description == "A description"
+
+
+def test_media_filtering_by_captions(db: Database):
+    with_caption, _ = db.upsert_media("/tmp/one.jpg", MediaKind.IMAGE)
+    without_caption, _ = db.upsert_media("/tmp/two.jpg", MediaKind.IMAGE)
+    scene = db.replace_scenes(with_caption.id, [(0.0, 0.0)])[0]
+    add_output(db, with_caption.id, scene.id, text="a blonde woman")
+    assert [item.id for item in db.list_media(has_captions=True)] == [with_caption.id]
+    assert [item.id for item in db.list_media(has_captions=False)] == [without_caption.id]
+    assert [item.id for item in db.list_media(caption_query="blonde")] == [with_caption.id]
+    assert db.list_media(caption_query="nothing here") == []
+
+
 def test_jobs_lifecycle(db: Database):
     job = db.create_job(JobKind.RUN, {"force": False})
     assert job.status is JobStatus.QUEUED
@@ -166,25 +215,20 @@ def test_stats_and_export(db: Database):
     db.upsert_tags([TagUpsert(name="night")])
     item, _ = db.upsert_media("/tmp/a.mp4", MediaKind.VIDEO, duration=4.0)
     scene = db.replace_scenes(item.id, [(0.0, 2.0), (2.0, 4.0)])[0]
-    db.upsert_caption(
-        scene.id,
-        step_id="describe",
-        step_name="Describe",
-        step_hash="h",
-        method="image",
-        prompt="p",
-        model="m",
-        text="a caption",
-    )
+    add_output(db, item.id, scene.id, text="a caption")
+    add_output(db, item.id, None, node_id="title", node_type="prompt", text="a title")
+    db.set_media_field(item.id, "title", "a title")
     db.set_scene_tags(scene.id, [("night", 0.8)], source="tags")
     stats = db.stats()
     assert stats.media == 1
     assert stats.scenes == 2
-    assert stats.captions == 1
+    assert stats.captions == 2
     assert stats.scene_tags == 1
     rows = list(db.iter_export_rows())
     assert len(rows) == 1
-    assert rows[0]["scenes"][0]["captions"][0]["text"] == "a caption"
+    assert rows[0]["scenes"][0]["outputs"][0]["text"] == "a caption"
+    assert rows[0]["outputs"][0]["text"] == "a title"
+    assert rows[0]["title"] == "a title"
     assert rows[0]["scenes"][0]["tags"] == ["night"]
     json.dumps(rows)
 
@@ -200,9 +244,11 @@ def test_scene_status_and_keyframe(db: Database):
 
 def test_delete_media_cascades(db: Database):
     item, _ = db.upsert_media("/tmp/a.mp4", MediaKind.VIDEO)
-    db.replace_scenes(item.id, [(0.0, 1.0)])
+    scene = db.replace_scenes(item.id, [(0.0, 1.0)])[0]
+    add_output(db, item.id, scene.id)
     assert db.delete_media(item.id) is True
     assert db.count_scenes() == 0
+    assert db.list_outputs(media_id=item.id) == []
 
 
 def test_open_database_helper(tmp_path):
@@ -210,7 +256,7 @@ def test_open_database_helper(tmp_path):
 
     db = open_database(tmp_path / "custom.db")
     try:
-        assert db.get_pipeline().steps
+        assert db.get_pipeline().nodes
     finally:
         db.close()
 
@@ -225,65 +271,68 @@ def test_iter_media_ids_batches(db: Database):
     assert list(db.iter_media_ids(status=MediaStatus.DONE)) == [2]
 
 
-def test_new_step_hash_supersedes_old_caption(db: Database):
+def test_new_hash_supersedes_old_output(db: Database):
     item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
     scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
-    base = dict(
-        step_id="describe",
-        step_name="Describe",
-        method="image",
-        prompt="p",
-        model="m",
-    )
-    db.upsert_caption(scene.id, step_hash="old", text="old text", **base)
-    db.upsert_caption(scene.id, step_hash="new", text="new text", **base)
-    captions = db.get_captions(scene.id)
-    assert len(captions) == 1
-    assert captions[0].step_hash == "new"
-    assert captions[0].text == "new text"
+    add_output(db, item.id, scene.id, node_hash="old", text="old text")
+    add_output(db, item.id, scene.id, node_hash="new", text="new text")
+    outputs = db.list_outputs(scene_id=scene.id)
+    assert len(outputs) == 1
+    assert outputs[0].node_hash == "new"
+    assert outputs[0].text == "new text"
     # The old hash is no longer cached, but the new one is.
-    assert db.get_caption(scene.id, "describe", "old") is None
-    assert db.get_caption(scene.id, "describe", "new") is not None
+    assert (
+        db.get_output(
+            scope=NodeLevel.scene,
+            media_id=item.id,
+            scene_id=scene.id,
+            node_id="describe",
+            node_hash="old",
+        )
+        is None
+    )
+    assert (
+        db.get_output(
+            scope=NodeLevel.scene,
+            media_id=item.id,
+            scene_id=scene.id,
+            node_id="describe",
+            node_hash="new",
+        )
+        is not None
+    )
 
 
-def test_migration_dedupes_historical_captions(db: Database, settings):
+def test_migration_moves_legacy_captions(db: Database):
     item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
     scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
-    base = dict(
-        step_id="describe",
-        step_name="Describe",
-        method="image",
-        prompt="p",
-        model="m",
+    # Recreate the pre-graph table the way an old database has it.
+    db._execute("DROP TABLE IF EXISTS outputs")
+    db._execute(
+        "CREATE TABLE captions (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "scene_id INTEGER NOT NULL, step_id TEXT NOT NULL, step_name TEXT, "
+        "step_hash TEXT NOT NULL, method TEXT NOT NULL, prompt TEXT NOT NULL, "
+        "model TEXT, text TEXT NOT NULL, usage TEXT, finish_reason TEXT, "
+        "latency_ms INTEGER, created_at TEXT NOT NULL)"
     )
-    db.upsert_caption(scene.id, step_hash="a", text="first", **base)
-    # Simulate a legacy duplicate row inserted without superseding.
     db._execute(
         "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
         "prompt, model, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (scene.id, "describe", "Describe", "b", "image", "p", "m", "second", "now"),
+        (scene.id, "describe", "Describe", "h", "image", "p", "m", "legacy", "now"),
     )
-    db.set_meta("captions_deduped", "")
+    db._init_schema()
+    db.set_meta("outputs_migrated", "")
     db._migrate()
-    captions = db.get_captions(scene.id)
-    assert [caption.text for caption in captions] == ["second"]
+    outputs = db.list_outputs(scene_id=scene.id)
+    assert [(o.node_id, o.text) for o in outputs] == [("describe", "legacy")]
+    assert db.get_meta("outputs_migrated") == "1"
 
 
-def test_caption_finish_reason_roundtrip(db: Database):
+def test_output_finish_reason_roundtrip(db: Database):
     item, _ = db.upsert_media("/tmp/a.jpg", MediaKind.IMAGE)
     scene = db.replace_scenes(item.id, [(0.0, 0.0)])[0]
-    caption = db.upsert_caption(
-        scene.id,
-        step_id="describe",
-        step_name="Describe",
-        step_hash="h",
-        method="image",
-        prompt="p",
-        model="m",
-        text="cut off",
-        finish_reason="length",
-    )
-    assert caption.finish_reason == "length"
-    assert db.get_captions(scene.id)[0].finish_reason == "length"
+    output = add_output(db, item.id, scene.id, text="cut off", finish_reason="length")
+    assert output.finish_reason == "length"
+    assert db.list_outputs(scene_id=scene.id)[0].finish_reason == "length"
     rows = list(db.iter_export_rows())
-    assert rows[0]["scenes"][0]["captions"][0]["finish_reason"] == "length"
+    assert rows[0]["scenes"][0]["outputs"][0]["finish_reason"] == "length"

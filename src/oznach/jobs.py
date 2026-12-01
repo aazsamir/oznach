@@ -3,6 +3,13 @@
 Long runs happen in asyncio tasks owned by :class:`JobManager`. Job state lives
 in SQLite so it survives restarts; the manager additionally fans events out to
 any number of subscribers (used by the web UI's SSE endpoint).
+
+Job kinds map to graph operations:
+
+``ingest``   add files, then optionally detect scenes and run the graph
+``prepare``  scene detection only
+``run``      the whole graph over many media items
+``caption``  the graph for one scene, or for every scene of one media item
 """
 
 from __future__ import annotations
@@ -16,10 +23,12 @@ from typing import Any
 
 from .config import Settings
 from .db import Database
-from .runner import PipelineError, PipelineRunner, RunOptions
-from .schemas import Job, JobKind, JobStatus, MediaItem, Scene
+from .runner import GraphRunner, PipelineError, RunOptions, plan_units
+from .schemas import Job, JobKind, JobStatus, MediaItem, OutputKind, Scene
 
 log = logging.getLogger(__name__)
+
+FINAL_STATUSES = (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED)
 
 
 class JobManager:
@@ -30,13 +39,13 @@ class JobManager:
         db: Database,
         settings: Settings,
         *,
-        runner_factory: type[PipelineRunner] | None = None,
+        runner_factory: type[GraphRunner] | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
-        self.runner_factory = runner_factory or PipelineRunner
+        self.runner_factory = runner_factory or GraphRunner
         self._tasks: dict[int, asyncio.Task[Any]] = {}
-        self._runners: dict[int, PipelineRunner] = {}
+        self._runners: dict[int, GraphRunner] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._lock = asyncio.Lock()
         # Jobs talk to one local LLM server; running a configurable number at a
@@ -106,7 +115,7 @@ class JobManager:
         return [job_id for job_id, task in self._tasks.items() if not task.done()]
 
     # -- execution ---------------------------------------------------------
-    def _make_runner(self, job_id: int) -> PipelineRunner:
+    def _make_runner(self, job_id: int) -> GraphRunner:
         def on_progress(event: dict[str, Any]) -> None:
             event = {**event, "job_id": job_id}
             self._broadcast(event)
@@ -153,109 +162,71 @@ class JobManager:
             self._runners.pop(job_id, None)
             final = self.db.get_job(job_id)
             if final is not None:
-                self._broadcast(
-                    {
-                        "type": "job_finished",
-                        "job": final.model_dump(mode="json"),
-                    }
-                )
+                self._broadcast({"type": "job_finished", "job": final.model_dump(mode="json")})
 
-    async def _run_caption(self, runner: PipelineRunner, job: Job) -> None:
-        """Caption one scene, or every scene of a media item, one at a time.
+    # -- progress ----------------------------------------------------------
+    def _watch(self, runner: GraphRunner, job: Job, scenes: Iterable[Scene]) -> Any:
+        """Count node completions into the job's ``done``/``failed``."""
 
-        ``total``/``done``/``failed`` track pipeline steps, so a media-wide run
-        reports progress across ``scenes * steps`` units.
-        """
-
-        params = job.params
-        pipeline = self.db.get_pipeline()
-        options = RunOptions(
-            force=bool(params.get("force", False)),
-            step_ids=params.get("step_ids"),
-        )
-        steps = [
-            step
-            for step in pipeline.enabled_steps
-            if (options.step_ids is None or step.id in options.step_ids)
-            and not runner._is_media_step(step)
-        ]
-        scenes = self._scenes_for_caption(params)
-        items = {scene.media_id: self.db.get_media(scene.media_id) for scene in scenes}
-        for media_id, item in items.items():
-            if item is None:
-                raise ValueError(f"media {media_id} not found")
-        media_steps = runner.media_steps(pipeline, options)
-        media_ids = list(items) if params.get("scene_id") is None else []
-        self.db.update_job(
-            job.id, total=len(scenes) * len(steps) + len(media_ids) * len(media_steps)
-        )
-
-        # The runner emits caption_step_* events; count the finished ones so
-        # GET /api/jobs/{id} (what the UI polls) reports real progress.
-        broadcast = runner.on_progress
         watched = {scene.id for scene in scenes}
-        errors: list[str] = []
+        broadcast = runner.on_progress
 
         def on_progress(event: dict[str, Any]) -> None:
-            if event.get("scene_id") in watched:
-                if event.get("type") == "caption_step_done":
+            scene_id = event.get("scene_id")
+            if scene_id is None or scene_id in watched:
+                if event.get("type") == "node_done":
                     self.db.increment_job(job.id, done=1)
-                elif event.get("type") == "caption_step_failed":
+                elif event.get("type") == "node_failed":
                     self.db.increment_job(job.id, failed=1)
             if broadcast is not None:
                 broadcast(event)
 
         runner.on_progress = on_progress
-        try:
-            for scene in scenes:
-                if runner.cancelled:
-                    break
-                try:
-                    await runner.caption_scene(
-                        items[scene.media_id], scene, pipeline, options=options
-                    )
-                except Exception as exc:
-                    # One bad scene must not stop the rest of the media item.
-                    errors.append(f"scene {scene.idx + 1}: {exc}")
-        finally:
-            runner.on_progress = broadcast
-        if not runner.cancelled and media_steps:
-            # Media-wide tag steps: one request per media item, not per scene.
-            for media_id in media_ids:
-                item = items[media_id]
-                try:
-                    done_steps = await runner.run_media_tags(item, pipeline, options=options)
-                    self.db.increment_job(job.id, done=len(done_steps))
-                except Exception as exc:
-                    self.db.increment_job(job.id, failed=len(media_steps))
-                    errors.append(f"tags: {exc}")
-        summary = self._caption_summary(scenes)
-        if errors:
-            # A broken scene is reported, not fatal: everything else was captioned.
-            summary["errors"] = errors[:20]
-        self.db.update_job(job.id, result=summary)
+        return broadcast
 
-    def _caption_summary(self, scenes: list[Scene]) -> dict[str, Any]:
-        return {
-            "media_ids": sorted({scene.media_id for scene in scenes}),
-            "scenes": len(scenes),
-            "captions": sum(len(self.db.get_captions(scene.id)) for scene in scenes),
-            "tags": sum(len(self.db.get_scene_tags(scene.id)) for scene in scenes),
-        }
+    # -- kinds -------------------------------------------------------------
+    async def _run_caption(self, runner: GraphRunner, job: Job) -> None:
+        """Caption one scene, or every scene of a media item."""
 
-    def _scenes_for_caption(self, params: dict[str, Any]) -> list[Scene]:
+        params = job.params
+        pipeline = self.db.get_pipeline()
+        options = RunOptions(
+            force=bool(params.get("force", False)),
+            node_ids=params.get("node_ids"),
+        )
         if params.get("scene_id") is not None:
             scene_id = int(params["scene_id"])
             scene = self.db.get_scene(scene_id)
             if scene is None:
                 raise ValueError(f"scene {scene_id} not found")
-            return [scene]
-        media_id = int(params.get("media_id") or 0)
-        if self.db.get_media(media_id) is None:
-            raise ValueError(f"media {media_id} not found")
-        return self.db.list_scenes(media_id)
+            item = self.db.get_media(scene.media_id)
+            if item is None:
+                raise ValueError(f"media {scene.media_id} not found")
+            self.db.update_job(job.id, total=plan_units(pipeline, [scene], options))
+            restore = self._watch(runner, job, [scene])
+            try:
+                stats = await runner.run_scene(item, scene, pipeline, options=options)
+            finally:
+                runner.on_progress = restore
+            self.db.update_job(job.id, result=_scene_summary(self.db, [scene], stats))
+            return
 
-    async def _run_ingest(self, runner: PipelineRunner, job: Job) -> None:
+        media_id = int(params.get("media_id") or 0)
+        item = self.db.get_media(media_id)
+        if item is None:
+            raise ValueError(f"media {media_id} not found")
+        scenes = self.db.list_scenes(media_id)
+        self.db.update_job(job.id, total=plan_units(pipeline, scenes, options))
+        restore = self._watch(runner, job, scenes)
+        try:
+            stats = await runner.run_media(
+                media_id, options=options, pipeline=pipeline, prepare=False
+            )
+        finally:
+            runner.on_progress = restore
+        self.db.update_job(job.id, result=_scene_summary(self.db, scenes, stats))
+
+    async def _run_ingest(self, runner: GraphRunner, job: Job) -> None:
         """Ingest paths, then (optionally) prepare and caption what arrived."""
 
         params = job.params
@@ -312,7 +283,7 @@ class JobManager:
                 )
         skipped.extend(prepare_errors)
         if not params.get("caption", False):
-            summary = self._ingest_summary(items)
+            summary = _media_summary(self.db, items)
             if skipped:
                 summary["errors"] = skipped[:20]
             self.db.update_job(job.id, result=summary)
@@ -321,76 +292,42 @@ class JobManager:
 
     async def _caption_media_items(
         self,
-        runner: PipelineRunner,
+        runner: GraphRunner,
         job: Job,
         items: list[MediaItem],
         *,
         ingest_errors: list[str] | None = None,
     ) -> None:
-        """Caption every scene of the given media items, one step at a time."""
+        """Run the graph over the given media items, one item at a time."""
 
         params = job.params
         pipeline = self.db.get_pipeline()
         options = RunOptions(
-            force=bool(params.get("force", False)), step_ids=params.get("step_ids")
+            force=bool(params.get("force", False)), node_ids=params.get("node_ids")
         )
-        steps = [
-            step
-            for step in pipeline.enabled_steps
-            if (options.step_ids is None or step.id in options.step_ids)
-            and not runner._is_media_step(step)
-        ]
         scenes = [scene for item in items for scene in self.db.list_scenes(item.id)]
-        media_steps = runner.media_steps(pipeline, options)
-        self.db.update_job(
-            job.id,
-            total=len(scenes) * len(steps) + len(items) * len(media_steps),
-            done=0,
-        )
-        watched = {scene.id for scene in scenes}
-        broadcast = runner.on_progress
-
-        def on_progress(event: dict[str, Any]) -> None:
-            if event.get("scene_id") in watched:
-                if event.get("type") == "caption_step_done":
-                    self.db.increment_job(job.id, done=1)
-                elif event.get("type") == "caption_step_failed":
-                    self.db.increment_job(job.id, failed=1)
-            if broadcast is not None:
-                broadcast(event)
-
-        runner.on_progress = on_progress
+        self.db.update_job(job.id, total=plan_units(pipeline, scenes, options), done=0)
+        restore = self._watch(runner, job, scenes)
         errors: list[str] = list(ingest_errors or [])
         try:
-            for scene in scenes:
+            for item in items:
                 if runner.cancelled:
                     break
                 try:
-                    await runner.caption_scene(
-                        self.db.get_media(scene.media_id), scene, pipeline, options=options
+                    stats = await runner.run_media(
+                        item.id, options=options, pipeline=pipeline, prepare=False
                     )
+                    errors.extend(stats.errors)
                 except Exception as exc:
-                    errors.append(f"scene {scene.idx + 1}: {exc}")
+                    errors.append(f"media {item.id}: {exc}")
         finally:
-            runner.on_progress = broadcast
-        if not runner.cancelled and media_steps:
-            for item in items:
-                try:
-                    done_steps = await runner.run_media_tags(item, pipeline, options=options)
-                    self.db.increment_job(job.id, done=len(done_steps))
-                except Exception as exc:
-                    self.db.increment_job(job.id, failed=len(media_steps))
-                    errors.append(f"media {item.id} tags: {exc}")
-        summary = self._ingest_summary(items)
+            runner.on_progress = restore
+        summary = _media_summary(self.db, items)
         if errors:
             summary["errors"] = errors[:20]
         self.db.update_job(job.id, result=summary)
 
-    def _ingest_summary(self, items: list[MediaItem]) -> dict[str, Any]:
-        scenes = [scene for item in items for scene in self.db.list_scenes(item.id)]
-        return {"media": len(items), **self._caption_summary(scenes)}
-
-    async def _run_prepare(self, runner: PipelineRunner, job: Job) -> None:
+    async def _run_prepare(self, runner: GraphRunner, job: Job) -> None:
         params = job.params
         media_ids = params.get("media_ids")
         force = bool(params.get("force", False))
@@ -420,11 +357,7 @@ class JobManager:
             if not media_ids:
                 self.db.update_job(job.id, total=count)
             self._broadcast(
-                {
-                    "type": "prepare_progress",
-                    "job_id": job.id,
-                    "media_id": media_id,
-                }
+                {"type": "prepare_progress", "job_id": job.id, "media_id": media_id}
             )
         self.db.update_job(
             job.id,
@@ -435,7 +368,7 @@ class JobManager:
             },
         )
 
-    async def _run_pipeline(self, runner: PipelineRunner, job: Job) -> None:
+    async def _run_pipeline(self, runner: GraphRunner, job: Job) -> None:
         params = job.params
         media_ids = params.get("media_ids")
         if media_ids:
@@ -447,7 +380,7 @@ class JobManager:
         ids = list(ids)
         options = RunOptions(
             force=bool(params.get("force", False)),
-            step_ids=params.get("step_ids"),
+            node_ids=params.get("node_ids"),
         )
         total = len(ids)
         errors: list[str] = []
@@ -480,7 +413,34 @@ class JobManager:
                 }
             )
         scenes = [scene for media_id in ids for scene in self.db.list_scenes(int(media_id))]
-        summary = self._caption_summary(scenes)
+        summary = _scene_summary(self.db, scenes, None)
         if errors:
             summary["errors"] = errors[:20]
         self.db.update_job(job.id, result=summary)
+
+
+def _scene_summary(db: Database, scenes: list[Scene], stats: Any) -> dict[str, Any]:
+    media_ids = sorted({scene.media_id for scene in scenes})
+    captions = sum(
+        len(db.list_outputs(scene_id=scene.id, kinds=[OutputKind.CAPTION])) for scene in scenes
+    )
+    tags = sum(len(db.get_scene_tags(scene.id)) for scene in scenes)
+    summary: dict[str, Any] = {
+        "media_ids": media_ids,
+        "scenes": len(scenes),
+        "captions": captions,
+        "tags": tags,
+    }
+    if stats is not None:
+        summary["nodes"] = stats.nodes
+        summary["cached"] = stats.cached
+        if stats.errors:
+            summary["errors"] = stats.errors[:20]
+    return summary
+
+
+def _media_summary(db: Database, items: list[MediaItem]) -> dict[str, Any]:
+    scenes = [scene for item in items for scene in db.list_scenes(item.id)]
+    summary = _scene_summary(db, scenes, None)
+    summary["media"] = len(items)
+    return summary

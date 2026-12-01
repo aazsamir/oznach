@@ -7,8 +7,49 @@ import pytest
 from fastapi.testclient import TestClient
 
 from oznach.app import create_app
-from oznach.schemas import ImageCaptionStep, Pipeline
-from tests.conftest import make_settings, requires_ffmpeg
+from oznach.schemas import (
+    Edge,
+    ImageNode,
+    LiteralNode,
+    Pipeline,
+    StoreTagsNode,
+    TagsNode,
+    TemplateNode,
+)
+
+
+def image_graph(*node_ids: str) -> Pipeline:
+    """A literal -> image node chain per requested node id."""
+
+    nodes: list = []
+    edges: list[Edge] = []
+    for node_id in node_ids:
+        nodes.append(LiteralNode(id=f"prompt_{node_id}", text=f"prompt for {node_id}"))
+        nodes.append(ImageNode(id=node_id))
+        edges.append(
+            Edge(**{"from": f"prompt_{node_id}", "to": node_id, "to_port": "prompt"})
+        )
+    return Pipeline(nodes=nodes, edges=edges)
+
+
+def tags_graph() -> Pipeline:
+    """The image chain plus a tag node reading its caption, and a sink."""
+
+    pipeline = image_graph("describe")
+    pipeline.nodes += [
+        TemplateNode(id="tag_prompt", template="tags:\n{tag_list}\n{a}"),
+        TagsNode(id="tags", max_tags=5),
+        StoreTagsNode(id="store_tags"),
+    ]
+    pipeline.edges += [
+        Edge(**{"from": "describe", "to": "tag_prompt", "to_port": "a"}),
+        Edge(**{"from": "tag_prompt", "to": "tags", "to_port": "prompt"}),
+        Edge(**{"from": "tags", "from_port": "tags", "to": "store_tags", "to_port": "tags"}),
+    ]
+    return pipeline
+
+
+from tests.conftest import make_settings, requires_ffmpeg  # noqa: E402
 
 
 @pytest.fixture()
@@ -82,16 +123,41 @@ def test_pipeline_crud(client: TestClient):
     response = client.get("/api/pipeline")
     assert response.status_code == 200
     original = response.json()
-    assert original["steps"]
+    assert original["nodes"]
 
-    pipeline = Pipeline(steps=[ImageCaptionStep(id="solo", prompt="x")])
+    pipeline = image_graph("solo")
     response = client.put("/api/pipeline", json=pipeline.model_dump(mode="json"))
     assert response.status_code == 200
-    assert response.json()["steps"][0]["id"] == "solo"
+    assert "solo" in [node["id"] for node in response.json()["nodes"]]
 
     response = client.post("/api/pipeline/reset")
     assert response.status_code == 200
-    assert response.json()["steps"][0]["id"] != "solo"
+    assert "solo" not in [node["id"] for node in response.json()["nodes"]]
+
+
+def test_pipeline_node_types(client: TestClient):
+    response = client.get("/api/pipeline/node-types")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["levels"] == ["run", "media", "scene"]
+    types = {spec["type"] for spec in payload["node_types"]}
+    assert {"literal", "template", "image", "video", "prompt", "tags", "combine"} <= types
+    image = next(spec for spec in payload["node_types"] if spec["type"] == "image")
+    assert image["levels"] == ["scene"]
+    assert any(port["name"] == "prompt" for port in image["inputs"])
+    widgets = {widget["name"] for widget in image["widgets"]}
+    assert {"frame_position", "max_pixels", "temperature"} <= widgets
+
+
+def test_pipeline_rejects_bad_wiring(client: TestClient):
+    payload = {
+        "nodes": [
+            {"id": "text", "type": "literal", "text": "x"},
+            {"id": "cap", "type": "image"},
+        ],
+        "edges": [{"from": "text", "to": "cap", "to_port": "nope"}],
+    }
+    assert client.put("/api/pipeline", json=payload).status_code == 422
 
 
 def test_openapi_schema_available(client: TestClient):
@@ -115,7 +181,7 @@ def test_pipeline_schema(client: TestClient):
 
 
 def test_pipeline_rejects_invalid(client: TestClient):
-    response = client.put("/api/pipeline", json={"steps": []})
+    response = client.put("/api/pipeline", json={"nodes": [{"id": "bad id", "type": "literal"}]})
     assert response.status_code == 422
 
 
@@ -179,7 +245,7 @@ def stub_runner(monkeypatch, client: TestClient) -> None:
     """Swap the LLM client used by background jobs for a canned one."""
 
     from oznach.llamacpp import ChatResult
-    from oznach.runner import PipelineRunner
+    from oznach.runner import GraphRunner
 
     class StubClient:
         async def chat(self, messages, **kwargs):
@@ -191,10 +257,10 @@ def stub_runner(monkeypatch, client: TestClient) -> None:
             pass
 
     def factory(db, settings, on_progress=None):
-        return PipelineRunner(db, settings, client=StubClient(), on_progress=on_progress)
+        return GraphRunner(db, settings, client=StubClient(), on_progress=on_progress)
 
     monkeypatch.setattr(client.app.state.oz.jobs, "runner_factory", factory)
-    pipeline = Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")])
+    pipeline = image_graph("describe")
     client.put("/api/pipeline", json=pipeline.model_dump(mode="json"))
 
 
@@ -230,8 +296,8 @@ def test_ingest_and_caption_in_one_request(client: TestClient, image_file: Path,
     media_id = finished["result"]["media_ids"][0]
     detail = client.get(f"/api/media/{media_id}").json()
     scene_id = detail["scenes"][0]["id"]
-    captions = client.get(f"/api/scenes/{scene_id}").json()["captions"]
-    assert [caption["text"] for caption in captions] == ["stub caption"]
+    outputs = client.get(f"/api/scenes/{scene_id}").json()["outputs"]
+    assert [output["text"] for output in outputs] == ["stub caption"]
 
 
 @requires_ffmpeg
@@ -290,23 +356,8 @@ def test_ingest_job_accepts_a_directory(client: TestClient, tmp_path: Path, imag
 
 @requires_ffmpeg
 def test_media_filters_by_captions_and_tags(client: TestClient, image_file: Path, monkeypatch):
-    from oznach.schemas import TagStep
-
     stub_runner(monkeypatch, client)
-    client.put(
-        "/api/pipeline",
-        json=Pipeline(
-            steps=[
-                ImageCaptionStep(id="describe", prompt="x"),
-                TagStep(
-                    id="tags",
-                    prompt="tags:\n{tag_list}",
-                    max_tags=5,
-                    include_previous_captions=True,
-                ),
-            ]
-        ).model_dump(mode="json"),
-    )
+    client.put("/api/pipeline", json=tags_graph().model_dump(mode="json"))
     client.post("/api/tags/one", json={"name": "bedroom"})
     captioned = client.post("/api/ingest", json={"paths": [str(image_file)], "caption": True})
     job = wait_for_job(client, captioned.json()["id"])
@@ -588,7 +639,7 @@ def wait_for_job(client: TestClient, job_id: int, timeout: float = 15.0) -> dict
 
 @requires_ffmpeg
 def test_caption_scene_endpoint(client: TestClient, image_file: Path, monkeypatch):
-    from oznach.runner import PipelineRunner
+    from oznach.runner import GraphRunner
 
     class StubClient:
         async def chat(self, messages, **kwargs):
@@ -600,16 +651,11 @@ def test_caption_scene_endpoint(client: TestClient, image_file: Path, monkeypatc
             pass
 
     def factory(db, settings, on_progress=None):
-        return PipelineRunner(db, settings, client=StubClient(), on_progress=on_progress)
+        return GraphRunner(db, settings, client=StubClient(), on_progress=on_progress)
 
     # The endpoint queues a background job, so the stub has to reach JobManager.
     monkeypatch.setattr(client.app.state.oz.jobs, "runner_factory", factory)
-    pipeline = Pipeline(
-        steps=[
-            ImageCaptionStep(id="describe", prompt="x"),
-            ImageCaptionStep(id="describe_again", prompt="y"),
-        ]
-    )
+    pipeline = image_graph("describe", "describe_again")
     client.put("/api/pipeline", json=pipeline.model_dump(mode="json"))
     response = client.post("/api/media/ingest", json={"paths": [str(image_file)]})
     media_id = response.json()[0]["id"]
@@ -624,11 +670,12 @@ def test_caption_scene_endpoint(client: TestClient, image_file: Path, monkeypatc
 
     finished = wait_for_job(client, job["id"])
     assert finished["status"] == "done"
-    # One job unit per pipeline step, so the UI can draw a progress bar.
-    assert (finished["done"], finished["total"]) == (2, 2)
+    # One job unit per node evaluation, so the UI can draw a progress bar:
+    # two literals plus two caption nodes on the single scene.
+    assert (finished["done"], finished["total"]) == (4, 4)
 
     detail = client.get(f"/api/scenes/{scene_id}").json()
-    assert [caption["text"] for caption in detail["captions"]] == ["stub caption", "stub caption"]
+    assert [output["text"] for output in detail["outputs"]] == ["stub caption", "stub caption"]
 
 
 def test_caption_scene_endpoint_404(client: TestClient):

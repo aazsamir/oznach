@@ -27,8 +27,9 @@ from .config import Settings
 from .db import Database
 from .jobs import JobManager
 from .llamacpp import LlamaClient, LlamaError
-from .runner import PipelineRunner
+from .runner import GraphRunner
 from .schemas import (
+    NODE_TYPES,
     CaptionJobRequest,
     ExportRow,
     IngestJobRequest,
@@ -40,7 +41,9 @@ from .schemas import (
     MediaItem,
     MediaKind,
     MediaStatus,
+    NodeLevel,
     Pipeline,
+    PortType,
     SceneDetail,
     Stats,
     Tag,
@@ -74,7 +77,7 @@ class JobCreate(BaseModel):
 class CaptionRequest(BaseModel):
     """Body for the caption endpoints (one scene, or every scene of a media)."""
 
-    step_ids: list[str] | None = None
+    node_ids: list[str] | None = None
     force: bool = False
 
 
@@ -92,7 +95,7 @@ class RecaptionRequest(BaseModel):
     scope: str = Field(default="all", pattern="^(all|missing_captions|media_ids)$")
     media_ids: list[int] | None = None
     force: bool = True
-    step_ids: list[str] | None = None
+    node_ids: list[str] | None = None
 
 
 class AppState:
@@ -276,6 +279,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def pipeline_schema() -> dict[str, Any]:
         return Pipeline.model_json_schema()
 
+    @app.get("/api/pipeline/node-types")
+    def node_types() -> dict[str, Any]:
+        """Everything the editor needs to draw a node and its side panel.
+
+        The web UI builds its node classes from this response, so a new node
+        type only ever has to be added on the Python side.
+        """
+
+        return {
+            "levels": [level.value for level in NodeLevel],
+            "port_types": [port.value for port in PortType],
+            "node_types": [spec.model_dump(mode="json") for spec in NODE_TYPES],
+        }
+
     # -- tags --------------------------------------------------------------
     @app.get("/api/tags", response_model=list[Tag])
     def list_tags(
@@ -414,7 +431,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {
                 "media_ids": ids,
                 "force": body.force,
-                "step_ids": body.step_ids,
+                "node_ids": body.node_ids,
             },
         )
 
@@ -437,7 +454,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     status_code=403,
                     detail=f"path not allowed by configuration: {path}",
                 )
-        runner = PipelineRunner(state.db, state.settings)
+        runner = GraphRunner(state.db, state.settings)
         try:
             items = runner.ingest(body.paths, recursive=body.recursive, extensions=body.extensions)
         except Exception as exc:
@@ -468,7 +485,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "prepare": body.prepare,
                 "caption": body.caption,
                 "force": body.force,
-                "step_ids": body.step_ids,
+                "node_ids": body.node_ids,
             },
         )
 
@@ -490,7 +507,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {
                     "media_id": body.media_id,
                     "force": body.force,
-                    "step_ids": body.step_ids,
+                    "node_ids": body.node_ids,
                 },
             )
         assert body.path is not None
@@ -504,7 +521,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "prepare": body.prepare,
                 "caption": True,
                 "force": body.force,
-                "step_ids": body.step_ids,
+                "node_ids": body.node_ids,
             },
         )
 
@@ -527,7 +544,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         force: bool = False,
         state: AppState = Depends(get_state),
     ) -> MediaItem:
-        runner = PipelineRunner(state.db, state.settings)
+        runner = GraphRunner(state.db, state.settings)
         try:
             return await asyncio.to_thread(runner.prepare_media, media_id, force=force)
         except Exception as exc:
@@ -566,7 +583,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="scene not found")
         return SceneDetail(
             **scene.model_dump(),
-            captions=state.db.get_captions(scene_id),
+            outputs=state.db.list_outputs(scene_id=scene_id),
             tags=state.db.get_scene_tags(scene_id),
         )
 
@@ -594,7 +611,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="media not found")
         if item.kind is MediaKind.IMAGE:
             return FileResponse(item.path)
-        runner = PipelineRunner(state.db, state.settings)
+        runner = GraphRunner(state.db, state.settings)
         try:
             frame = await asyncio.to_thread(runner.frame_for_position, item, scene, position, None)
         except Exception as exc:
@@ -625,7 +642,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {
                 "scene_id": scene_id,
                 "force": body.force,
-                "step_ids": body.step_ids,
+                "node_ids": body.node_ids,
             },
         )
 
@@ -649,7 +666,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {
                 "media_id": media_id,
                 "force": body.force,
-                "step_ids": body.step_ids,
+                "node_ids": body.node_ids,
             },
         )
 

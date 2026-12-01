@@ -16,12 +16,15 @@ multimodal GGUF model served by `llama-server` works.
   button.
 - **JSON API** (FastAPI) and a **CLI** (`oznach`) over the same engine.
 - **Scene detection** for videos with ffmpeg, with min/max scene length.
-- **Pluggable captioning steps** — image, video and tag steps, each with its own
+- **Graph pipeline** — connect nodes on a canvas (litegraph); a node's level
+  (per run / per media / per scene) is derived from its wiring, and the
+  `combine` node lets a prompt work on every scene's captions at once.
+- **Pluggable captioning nodes** — image, video and tag nodes, each with its own
   prompt. One scene can be captioned by many prompts.
 - **Tag extraction** from a predefined, user-editable danbooru-style vocabulary.
 - **JSON output** with a stable schema, streamed as JSONL or JSON.
 - **Long-running jobs** with progress, cancellation and restart recovery.
-- Cached captions keyed by a hash of the step, so re-runs are cheap and `--force`
+- Cached outputs keyed by a hash of the node and its inputs, so re-runs are cheap and `--force`
   is explicit.
 
 ## Install
@@ -82,9 +85,9 @@ Useful settings:
 | key | default | meaning |
 | --- | --- | --- |
 | `llm_base_url` | `http://127.0.0.1:11434/v1` | llama.cpp base URL |
-| `image_model` | `image/photomodel:MEDIUM` | model id for image steps |
-| `video_model` | same as image | model id for video steps |
-| `text_model` | `unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M` | model id for tag steps |
+| `image_model` | `image/photomodel:MEDIUM` | model id for image nodes |
+| `video_model` | same as image | model id for video nodes |
+| `text_model` | `unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M` | model id for tag/prompt nodes |
 | `concurrency` | `2` | parallel scene workers |
 | `request_timeout` | `600` | per-request timeout in seconds |
 | `disable_thinking` | `false` | opt-in: send `chat_template_kwargs={"enable_thinking": false}`; ignored by templates without that flag |
@@ -123,72 +126,96 @@ oznach serve                  # honours host/port/log_level/access_log/api_token
 
 ## Pipeline
 
-The pipeline is stored in the database and editable from the CLI, the API or
-the web UI. The web UI has a form editor (scene detection, default models,
-per-step prompt/temperature/model settings, drag-free reordering, add/duplicate/
-delete steps) with a raw-JSON escape hatch behind the "raw JSON" toggle. See
-`oznach pipeline show` for the default. Three step types exist:
+The pipeline is a **graph**: nodes connected by typed wires, stored in the
+database and edited in the web UI (litegraph canvas + side panel), the CLI or
+the API. `oznach pipeline show` prints the default.
 
 ```jsonc
 {
   "name": "default",
-  "system_prompt": "You are a precise visual describer…",  // every step, unless overridden
-  "reply_prefix": "The scene shows",                       // assistant prefill, tag steps excluded
+  "system_prompt": "You are a precise visual describer…",
+  "reply_prefix": "The scene shows",
   "scene_detection": { "enabled": true, "threshold": 0.1, "min_scene_seconds": 1.0 },
-  "steps": [
-    {
-      "type": "image",              // one keyframe per scene
-      "id": "describe",
-      "prompt": "Describe this scene in detail…",
-      "frame_position": 0.5,        // 0 = start, 1 = end
-      "temperature": 0.2,
-      "max_tokens": 512
-    },
-    {
-      "type": "video",              // sampled frames as one multi-image message
-      "id": "video_action",
-      "prompt": "These frames are samples from one scene…",
-      "max_clip_seconds": 15.0,     // cap the captioned segment length
-      "max_frames": 4,              // 4-6 keeps multi-image prompts inside a 4k context
-      "max_pixels": 0               // per-frame budget, overrides the setting
-    },
-    {
-      "type": "tags",
-      "id": "tags",
-      "prompt": "Pick tags from the allowed list…\n{tag_list}",
-      "scope": "scene",            // or "media": one call for the whole video
-      "max_tags": 20,
-      "allow_new_tags": false
-    }
+  "nodes": [
+    { "id": "prompt_describe", "type": "literal", "text": "Describe this scene…" },
+    { "id": "describe", "type": "image", "frame_position": 0.5, "max_tokens": 1024 },
+    { "id": "all_captions", "type": "template", "template": "{a}\n\n{b}\n\n{c}\n\n{d}" },
+    { "id": "tags", "type": "tags", "max_tags": 20 },
+    { "id": "store_tags", "type": "store_tags" }
+  ],
+  "edges": [
+    { "from": "prompt_describe", "to": "describe", "to_port": "prompt" },
+    { "from": "describe", "to": "all_captions", "to_port": "a" },
+    { "from": "all_captions", "to": "tags", "to_port": "prompt" },
+    { "from": "tags", "from_port": "tags", "to": "store_tags", "to_port": "tags" }
   ]
 }
 ```
 
-A tag step runs per scene by default. `"scope": "media"` runs it once for the
-whole media item instead: it gets every scene's captions (labelled
-`Scene 3 (12.0s-24.5s): …`) in `{captions}`, makes a single request, and applies
-the resulting tags to all scenes so per-scene views and exports are unchanged.
-The raw reply is stored as a caption on the first scene, and the aggregated text
-is part of the cache key — editing a caption re-runs it. Past 12k characters of
-captions the blocks are trimmed evenly (with a log warning) to stay inside the
-model's context window; a long video's tag prompt is otherwise easily larger than
-a 4k context.
+### Levels: how "per scene" and "per media" fall out of the wiring
 
-Image and video steps accept optional `max_side` and `max_pixels` fields, which
-override `max_side` / `image_max_pixels` from the settings. Downscaling is done
-by ffmpeg, never upscales and keeps the aspect ratio; the resize budget is part
-of the frame cache path and of the caption cache key, so changing it re-captions
-instead of reusing old frames.
+Every value in the graph has a level — `run` (constant for the whole run),
+`media` (one value per media item) or `scene` (one value per scene). A node's
+level is **derived from its inputs**, so nobody declares batching by hand:
+
+- a node fed by scene captions runs once **per scene**;
+- the same node type fed only by literals runs once **per media item**;
+- `combine` is the one explicit crossing: it collects every scene's value into a
+  single media-level block.
+
+That is how a title (or a whole-video tag call) works: feed `combine` the scene
+captions, feed its block into a `prompt` node. Editing one caption then
+invalidates only that caption, the combined block and the title — not the rest
+of the pipeline.
+
+Node types (`GET /api/pipeline/node-types` serves the same table to the UI):
+
+| type | level | what it does |
+| --- | --- | --- |
+| `literal` | run | a constant string |
+| `template` | derived | fills `{a}`…`{d}` from its inputs, plus subject placeholders |
+| `prompt` | media/scene | one text-only model call |
+| `image` | scene | caption one keyframe |
+| `video` | scene | caption a scene as several frames in one request |
+| `tags` | media/scene | pick tags from the vocabulary (`{tag_list}`, `{max_tags}`) |
+| `combine` | media | collapse every scene's value into one labelled block |
+| `store_tags` | derived | write a tags value into `scene_tags` |
+| `store_field` | media | copy a value into `media.title` / `media.description` |
+
+Ports are typed (`text`, `tags`) and validated when the graph is saved: unknown
+ports, type mismatches, scene values feeding a media-only node and cycles are all
+rejected with a message naming the node. A value from a *lower* level is
+broadcast, so a per-media prompt can feed a per-scene node.
+
+### Outputs and caching
+
+`outputs` holds one row per (node, subject, node hash) and doubles as the node
+cache: a run that hits the cache makes no request. Scene-level rows are the
+captions shown per scene; media-level rows (a title, a whole-video tag block)
+show up in the media header, and `store_field` also copies its value into the
+media row so the list, the export and search can use it.
+
+A node's hash covers its own config, the resolved model, the pipeline-wide
+system prompt/prefix, the hashes of its inputs and the rendered text — so
+`{media_name}`, `{scene_index}` and the tag vocabulary are part of the key.
 
 Prompts support these placeholders (unknown braces are left untouched, so JSON
-examples are safe):
+examples are safe): `{media_path}`, `{media_name}`, `{media_kind}`,
+`{media_title}`, `{duration}`, `{width}`, `{height}`, `{count}`, `{scene_index}`,
+`{scene_start}`, `{scene_end}`, `{scene_duration}`, and on tag nodes `{tag_list}`
+and `{max_tags}`. `template` nodes add `{a}`…`{d}`; `combine` labels know
+`{index}`, `{start}`, `{end}`, `{duration}` and `{count}`.
 
-`{media_path}`, `{media_name}`, `{media_kind}`, `{scene_index}`, `{scene_start}`,
-`{scene_end}`, `{scene_duration}`, `{captions}`, `{caption}`, `{tag_list}`,
-`{max_tags}`.
+`combine` trims long inputs: past `max_chars` (12k by default) every scene's
+block is trimmed evenly so a long video still fits the context window.
 
-`system_prompt` lives on the pipeline and applies to every step; a step can set
-its own to override it (the tag step in the default pipeline does).
+Prompts are nodes: a model call has a `prompt` input that must be wired to a
+`literal` or `template`. Standing instructions (`system_prompt`) and sampling
+knobs (`temperature`, `max_tokens`, `model`, …) stay on the node, so editing text
+is a canvas + side-panel job while the knobs are a form.
+
+`system_prompt` lives on the pipeline and applies to every model call; a node
+can set its own to override it.
 
 `reply_prefix` is also pipeline-wide: an assistant prefill that llama.cpp
 continues instead of letting the model choose its opening tokens, so the reply is
@@ -209,30 +236,30 @@ count of refusals or truncated answers out of 6:
 | `People:` | 0/6 | 0/6 | 0/6 | 2.1 s |
 | `The scene shows` | 0/6 | 0/6 | 0/6 | 2.1 s |
 
-`The scene shows` is the default because it reads as a normal sentence in every
-step and does not impose a bullet/header layout. Tag steps and any step with its
-own `json_schema` never get a prefix: llama.cpp rejects a prefill together with a
-grammar (HTTP 400 "Failed to initialize samplers"), and tag steps always run under
-one.
+`The scene shows` is the default because it reads as a normal sentence in both
+image and video nodes and does not impose a bullet/header layout. Tag nodes and
+any node with its own `json_schema` never get a prefix: llama.cpp rejects a
+prefill together with a grammar (HTTP 400 "Failed to initialize samplers"), and
+tag nodes always run under one.
 
-Steps run in order per scene; `{captions}` contains the outputs of earlier steps
-when `include_previous_captions` is true. Captions are cached by a hash of the
-step definition plus the resolved model, so editing a prompt or model
-invalidates only that step.
+`max_side` / `max_pixels` on `image` and `video` nodes override the settings.
+Downscaling is done by ffmpeg, never upscales and keeps the aspect ratio; the
+resize budget is part of the frame cache path and of the node cache key, so
+changing it re-captions instead of reusing old frames.
 
 Thinking-capable models (Gemma 4, Qwen3, …) often emit their chain of thought
 as the message content, which burns the token budget and cuts the caption off.
 Thinking is left enabled by default. If a model dumps its reasoning into the
 caption, set `disable_thinking: true` (or `OZNACH_DISABLE_THINKING=true`) to
 send `chat_template_kwargs={"enable_thinking": false}`; llama.cpp ignores that
-flag on models that do not support it. Each step can also override arbitrary
+flag on models that do not support it. Each node can also override arbitrary
 request fields with `extra_body`, e.g.
 `{"chat_template_kwargs": {"enable_thinking": false}}`.
 
 If a response hits the limit (`finish_reason == "length"`), the runner retries
-automatically (at most 3 times): video steps halve `max_frames` while the prompt
-is close to the context window, then every step doubles `max_tokens` up to 2048.
-Captions that remain truncated are stored with their `finish_reason` and shown
+automatically (at most 3 times): video nodes halve `max_frames` while the prompt
+is close to the context window, then every node doubles `max_tokens` up to 2048.
+Outputs that remain truncated are stored with their `finish_reason` and shown
 with a **truncated** badge in the web UI.
 
 ### Frame size
@@ -270,16 +297,21 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
   "duration": 12.5,
   "width": 1920,
   "height": 1080,
+  "title": "a title from a media-level node",   // null unless a store_field sink ran
+  "outputs": [                                   // media-level results (kind != value)
+    { "node_id": "title", "node_type": "prompt", "kind": "caption", "text": "…" }
+  ],
   "scenes": [
     {
       "index": 0,
       "start": 0.0,
       "end": 4.2,
       "duration": 4.2,
-      "captions": [
+      "outputs": [
         {
-          "step_id": "describe",
-          "method": "image",
+          "node_id": "describe",
+          "node_type": "image",
+          "kind": "caption",
           "text": "…",
           "model": "…",
           "finish_reason": "stop"
@@ -299,8 +331,10 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
 | GET | `/api/schema.json` | OpenAPI document (same as `/openapi.json`) |
 | GET | `/api/stats` | counts |
 | GET | `/api/models` | models from llama.cpp |
-| GET/PUT | `/api/pipeline` | read / replace the pipeline |
+| GET/PUT | `/api/pipeline` | read / replace the graph (invalid wiring → 422) |
 | POST | `/api/pipeline/reset` | restore defaults |
+| GET | `/api/pipeline/node-types` | node palette for the editor: ports, levels, widgets |
+| GET | `/api/pipeline/schema` | JSON schema of the graph document |
 | GET | `/api/tags` | list tags |
 | GET | `/api/tags/{id}` | read one tag |
 | POST | `/api/tags` | bulk upsert |
@@ -330,6 +364,7 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
 | GET | `/api/export?format=jsonl\|json` | export dataset |
 | GET | `/api/export/schema` | JSON schema for export rows |
 | GET | `/api/media/{id}/thumbnail` | first keyframe / original image |
+| GET | `/api/scenes/{id}` | one scene with its `outputs` and `tags` |
 
 ### Bad files
 
@@ -339,7 +374,7 @@ the job's `result.errors` (or `X-Oznach-Skipped` for the synchronous ingest), an
 the rest of the batch continues. A batch job only reports `failed` when it could
 not do any work at all.
 
-Steps with a `json_schema` — tag steps — always send
+Nodes with a `json_schema` — tag nodes — always send
 `chat_template_kwargs={"enable_thinking": false}`: a grammar constrains every
 generated token, so a thinking model would spend the budget on prose that the
 grammar then rejects.
@@ -407,9 +442,11 @@ curl -s localhost:8731/api/jobs/12
 `recursive`, `extensions`, `prepare` (default `true`) and `caption` (default
 `false`). `POST /api/caption` takes exactly one of `path` or `media_id`; with
 `path` the job ingests and prepares the file first, so a single call covers media
-oznach has never seen. Captions themselves live on the media: `GET
-/api/media/{id}` returns every scene with its captions and tags. Job progress
-events are also available as SSE on `/api/jobs/events/stream`.
+oznach has never seen. Outputs themselves live on the media: `GET
+/api/media/{id}` returns every scene with its `outputs` and tags, plus the
+media-level `outputs` and the projected `title`. Job progress events are also
+available as SSE on `/api/jobs/events/stream` (one `node_done`/`node_failed` per
+node evaluation).
 
 ## Development
 
@@ -419,4 +456,13 @@ events are also available as SSE on `/api/jobs/events/stream`.
 
 Tests generate their own media with ffmpeg; no network access is required. The
 llama.cpp client is exercised with `httpx.MockTransport`, and the engine with a
-fake chat client.
+fake chat client (keyword-routed responses, so concurrent node evaluations do not
+race).
+
+The web UI vendors `litegraph.min.js` under `src/oznach/web/vendor/` (MIT, no
+build step): the canvas draws the graph and every editable field lives in a DOM
+side panel built from `/api/pipeline/node-types`.
+
+A pipeline stored by an older version (a list of `steps`) is converted to a graph
+on first load by `oznach.migrate`; the converted graph is written back so the old
+JSON is not lost.

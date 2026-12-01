@@ -12,42 +12,63 @@ from oznach import media as media_mod
 from oznach.db import Database
 from oznach.llamacpp import ChatResult
 from oznach.runner import (
+    GraphRunner,
     PipelineError,
-    PipelineRunner,
     RunOptions,
     _extract_json,
     parse_tags,
+    plan_units,
     render_prompt,
 )
 from oznach.schemas import (
-    ImageCaptionStep,
+    CombineNode,
+    Edge,
+    ImageNode,
+    LiteralNode,
     MediaKind,
     MediaStatus,
+    NodeLevel,
+    OutputKind,
     Pipeline,
-    SceneDetection,
-    TagStep,
-    VideoCaptionStep,
-    step_cache_key,
+    PromptNode,
+    SceneStatus,
+    StoreFieldNode,
+    StoreTagsNode,
+    TagsNode,
+    TemplateNode,
+    VideoNode,
 )
-from tests.conftest import FakeClient, requires_ffmpeg
+from tests.conftest import FakeClient, RouterClient, requires_ffmpeg, user_text
 
 
 # ------------------------------------------------------------------ helpers
-def test_render_prompt_known_placeholders():
-    text = render_prompt(
-        "Path {media_path} scene {scene_index} of {scene_duration}s",
-        {"media_path": "/x.mp4", "scene_index": 2, "scene_duration": 1.5},
+def E(
+    source: str, target: str, *, to_port: str = "prompt", from_port: str = "text"
+) -> Edge:
+    return Edge(**{"from": source, "from_port": from_port, "to": target, "to_port": to_port})
+
+
+def one_node_graph(node_type: type, **fields) -> Pipeline:
+    """A literal -> <node> graph, the smallest useful pipeline."""
+
+    prompt_text = fields.pop("prompt_text", "describe this")
+    node = node_type(id="node", **fields)
+    return Pipeline(
+        nodes=[LiteralNode(id="prompt", text=prompt_text), node],
+        edges=[E("prompt", "node")],
     )
-    assert text == "Path /x.mp4 scene 2 of 1.5s"
+
+
+def test_render_prompt_known_placeholders():
+    assert render_prompt("hi {name}", {"name": "samir"}) == "hi samir"
 
 
 def test_render_prompt_leaves_unknown_braces():
-    text = render_prompt('Return {"tags": []} for {captions}', {"captions": "a"})
-    assert text == 'Return {"tags": []} for a'
+    assert render_prompt('{"a": 1} {nope}', {}) == '{"a": 1} {nope}'
 
 
 def test_render_prompt_joins_lists():
-    assert render_prompt("{tag_list}", {"tag_list": ["a", "b"]}) == "a\nb"
+    assert render_prompt("{items}", {"items": ["a", "b"]}) == "a\nb"
 
 
 def test_extract_json_plain():
@@ -55,15 +76,15 @@ def test_extract_json_plain():
 
 
 def test_extract_json_fenced():
-    assert _extract_json('```json\n{"a": 1}\n```') == {"a": 1}
+    assert _extract_json('```json\n{"a": 2}\n```') == {"a": 2}
 
 
 def test_extract_json_with_prose():
-    assert _extract_json('Sure! {"tags": ["x"]} hope that helps') == {"tags": ["x"]}
+    assert _extract_json('Sure! {"a": 3} hope that helps') == {"a": 3}
 
 
 def test_extract_json_array():
-    assert _extract_json("here: [1, 2]") == [1, 2]
+    assert _extract_json("[1, 2]") == [1, 2]
 
 
 def test_extract_json_invalid():
@@ -72,126 +93,78 @@ def test_extract_json_invalid():
 
 
 def test_parse_tags_strings():
-    pairs = parse_tags(
-        '{"tags": ["Red Hair", "night"]}',
-        allowed={"red_hair", "night"},
-        allow_new=False,
-        min_confidence=0.0,
-        limit=10,
-    )
-    assert pairs == [("red_hair", None), ("night", None)]
+    pairs = parse_tags('["A", "b"]', allowed=None, allow_new=True, min_confidence=0, limit=10)
+    assert pairs == [("a", None), ("b", None)]
 
 
 def test_parse_tags_objects_and_confidence():
-    payload = json.dumps(
-        {
-            "tags": [
-                {"tag": "night", "confidence": 0.9},
-                {"tag": "day", "confidence": 0.1},
-                {"name": "bed"},
-            ]
-        }
-    )
-    pairs = parse_tags(
-        payload,
-        allowed={"night", "day", "bed"},
-        allow_new=False,
-        min_confidence=0.5,
-        limit=10,
-    )
-    assert pairs == [("night", 0.9), ("bed", None)]
+    text = '{"tags": [{"tag": "red_hair", "confidence": 0.9}, {"name": "night", "score": 0.4}]}'
+    pairs = parse_tags(text, allowed=None, allow_new=True, min_confidence=0, limit=10)
+    assert pairs == [("red_hair", 0.9), ("night", 0.4)]
 
 
 def test_parse_tags_filters_unknown():
     pairs = parse_tags(
-        '["night", "unknown"]',
-        allowed={"night"},
-        allow_new=False,
-        min_confidence=0.0,
-        limit=10,
+        '["known", "other"]', allowed={"known"}, allow_new=False, min_confidence=0, limit=10
     )
-    assert pairs == [("night", None)]
+    assert pairs == [("known", None)]
 
 
 def test_parse_tags_allows_new():
     pairs = parse_tags(
-        '["brand_new"]',
-        allowed={"night"},
-        allow_new=True,
-        min_confidence=0.0,
-        limit=10,
+        '["brand_new"]', allowed={"known"}, allow_new=True, min_confidence=0, limit=10
     )
     assert pairs == [("brand_new", None)]
 
 
 def test_parse_tags_respects_limit():
-    pairs = parse_tags(
-        '["a", "b", "c"]',
-        allowed=None,
-        allow_new=True,
-        min_confidence=0.0,
-        limit=2,
-    )
+    pairs = parse_tags('["a", "b", "c"]', allowed=None, allow_new=True, min_confidence=0, limit=2)
     assert len(pairs) == 2
 
 
 def test_parse_tags_rejects_bad_shape():
     with pytest.raises(PipelineError):
-        parse_tags(
-            '{"nope": 1}',
-            allowed=None,
-            allow_new=True,
-            min_confidence=0.0,
-            limit=10,
-        )
+        parse_tags('{"nope": 1}', allowed=None, allow_new=True, min_confidence=0, limit=5)
 
 
-# ------------------------------------------------------------------- ingest
 def test_collect_paths(tmp_path: Path):
+    (tmp_path / "sub").mkdir()
+    a = tmp_path / "a.jpg"
+    b = tmp_path / "sub" / "b.mp4"
+    a.write_bytes(b"x")
+    b.write_bytes(b"x")
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    (tmp_path / "a.jpg").write_bytes(b"x")
-    (tmp_path / "b.mp4").write_bytes(b"x")
-    (tmp_path / "note.txt").write_bytes(b"x")
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (sub / "c.png").write_bytes(b"x")
-
-    flat = runner.collect_paths([tmp_path])
-    assert {path.name for path in flat} == {"a.jpg", "b.mp4"}
-
-    recursive = runner.collect_paths([tmp_path], recursive=True)
-    assert {path.name for path in recursive} == {"a.jpg", "b.mp4", "c.png"}
-
-    with pytest.raises(PipelineError):
-        runner.collect_paths([tmp_path / "missing"])
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    assert runner.collect_paths([tmp_path]) == [a.resolve()]
+    assert runner.collect_paths([tmp_path], recursive=True) == [a.resolve(), b.resolve()]
 
 
 def test_collect_paths_extension_filter(tmp_path: Path):
+    a = tmp_path / "a.jpg"
+    b = tmp_path / "b.mp4"
+    a.write_bytes(b"x")
+    b.write_bytes(b"x")
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    (tmp_path / "a.jpg").write_bytes(b"x")
-    (tmp_path / "b.mp4").write_bytes(b"x")
-    found = runner.collect_paths([tmp_path], extensions=["mp4"])
-    assert [path.name for path in found] == ["b.mp4"]
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    assert runner.collect_paths([tmp_path], extensions=["mp4"]) == [b.resolve()]
 
 
 def test_collect_paths_rejects_unsupported(tmp_path: Path):
+    bad = tmp_path / "notes.txt"
+    bad.write_text("hello")
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    bad = tmp_path / "note.txt"
-    bad.write_bytes(b"x")
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
     with pytest.raises(PipelineError):
         runner.collect_paths([bad])
 
 
 # ------------------------------------------------------------------- runner
-def _settings(tmp_path: Path):
+def _settings(tmp_path: Path, **overrides):
     from tests.conftest import make_settings
 
     settings = make_settings(tmp_path)
     settings.ensure_dirs()
-    return settings
+    return replace(settings, **overrides) if overrides else settings
 
 
 def _db(settings):
@@ -203,9 +176,16 @@ async def test_prepare_and_run_image(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
-    pipeline = Pipeline(steps=[ImageCaptionStep(id="describe", prompt="Describe {media_name}")])
-    db.set_pipeline(pipeline)
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="prompt", text="Describe {media_name}"),
+                ImageNode(id="describe"),
+            ],
+            edges=[E("prompt", "describe")],
+        )
+    )
     item = runner.ingest([image_file])[0]
     assert item.kind is MediaKind.IMAGE
 
@@ -216,10 +196,10 @@ async def test_prepare_and_run_image(tmp_path: Path, image_file: Path):
 
     stats = await runner.run_media(item.id)
     assert stats.failed == 0
-    captions = db.get_captions(scene.id)
-    assert len(captions) == 1
-    assert captions[0].text == "a detailed caption"
-    assert _user_content(client.calls[0])[-1]["text"].startswith("Describe ")
+    outputs = db.list_outputs(scene_id=scene.id)
+    assert [(o.node_id, o.kind) for o in outputs] == [("describe", OutputKind.CAPTION)]
+    assert outputs[0].text == "a detailed caption"
+    assert user_text(client.calls[0]["messages"]).startswith("Describe ")
     assert db.get_media(item.id).status is MediaStatus.DONE
     db.close()
 
@@ -229,36 +209,40 @@ async def test_second_run_uses_cache(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
     item = runner.ingest([image_file])[0]
     await runner.run_media(item.id)
     first_calls = len(client.calls)
-    await runner.run_media(item.id)
+    stats = await runner.run_media(item.id)
     assert len(client.calls) == first_calls
+    assert stats.cached == 1
     await runner.run_media(item.id, options=RunOptions(force=True))
     assert len(client.calls) == first_calls + 1
     db.close()
 
 
 @requires_ffmpeg
-async def test_run_only_selected_steps(tmp_path: Path, image_file: Path):
+async def test_run_only_selected_nodes(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
+    runner = GraphRunner(db, settings, client=client)
     db.set_pipeline(
         Pipeline(
-            steps=[
-                ImageCaptionStep(id="a", prompt="a"),
-                ImageCaptionStep(id="b", prompt="b"),
-            ]
+            nodes=[
+                LiteralNode(id="pa", text="a"),
+                LiteralNode(id="pb", text="b"),
+                ImageNode(id="a"),
+                ImageNode(id="b"),
+            ],
+            edges=[E("pa", "a"), E("pb", "b")],
         )
     )
     item = runner.ingest([image_file])[0]
-    await runner.run_media(item.id, options=RunOptions(step_ids=["b"]))
+    await runner.run_media(item.id, options=RunOptions(node_ids=["b"]))
     scene = db.list_scenes(item.id)[0]
-    assert [caption.step_id for caption in db.get_captions(scene.id)] == ["b"]
+    assert {output.node_id for output in db.list_outputs(scene_id=scene.id)} == {"b"}
     db.close()
 
 
@@ -267,80 +251,69 @@ async def test_reply_prefix_is_sent_as_assistant_prefill(tmp_path: Path, image_f
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient(responses=[ChatResult(text="People: one woman", model="fake")])
-    runner = PipelineRunner(db, settings, client=client)
+    runner = GraphRunner(db, settings, client=client)
     db.set_pipeline(
         Pipeline(
-            reply_prefix="People:",
-            steps=[ImageCaptionStep(id="describe", prompt="x")],
+            nodes=[LiteralNode(id="prompt", text="x"), ImageNode(id="describe")],
+            edges=[E("prompt", "describe")],
+            reply_prefix="The scene shows",
         )
     )
     item = runner.ingest([image_file])[0]
     await runner.run_media(item.id)
     messages = client.calls[0]["messages"]
-    assert messages[-1] == {"role": "assistant", "content": "People:"}
-    assert messages[-2]["role"] == "user"
-    scene = db.list_scenes(item.id)[0]
-    assert db.get_captions(scene.id)[0].text == "People: one woman"
+    assert messages[-1] == {"role": "assistant", "content": "The scene shows"}
+    assert db.list_outputs(scene_id=db.list_scenes(item.id)[0].id)[0].text == "People: one woman"
     db.close()
 
 
-def test_grammar_steps_disable_thinking(tmp_path: Path):
+def test_grammar_nodes_disable_thinking(tmp_path: Path):
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    tag = TagStep(id="tags", prompt="x", json_schema={"type": "object"})
-    caption = ImageCaptionStep(id="describe", prompt="x")
-    assert runner._extra_body(tag) == {"chat_template_kwargs": {"enable_thinking": False}}
-    # Caption steps are untouched unless the setting asks for it.
-    assert runner._extra_body(caption) is None
-
-
-def test_prefix_changes_the_cache_key():
-    step = ImageCaptionStep(id="describe", prompt="x")
-    assert step_cache_key(step, "m") != step_cache_key(step, "m", prefix="The scene shows")
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    tag = TagsNode(id="tags", json_schema={"type": "object"})
+    caption = ImageNode(id="describe")
+    pipeline = Pipeline(nodes=[LiteralNode(id="a", text="x"), tag, caption])
+    assert runner._extra_body(pipeline, tag) == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+    # Caption nodes are untouched unless the setting asks for it.
+    assert runner._extra_body(pipeline, caption) is None
 
 
 def test_reply_prefix_comes_from_the_pipeline(tmp_path: Path):
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    step = ImageCaptionStep(id="describe", prompt="x")
-    on = Pipeline(reply_prefix="A photo of", steps=[step])
-    assert runner.reply_prefix(on, step) == "A photo of"
-    assert runner.reply_prefix(Pipeline(steps=[step]), step) is None
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    node = ImageNode(id="describe")
+    with_prefix = Pipeline(reply_prefix="A photo of", nodes=[node])
+    assert runner.reply_prefix(with_prefix, node) == "A photo of"
+    assert runner.reply_prefix(Pipeline(nodes=[node]), node) is None
 
 
-def test_reply_prefix_skips_grammar_steps(tmp_path: Path):
+def test_reply_prefix_skips_grammar_nodes(tmp_path: Path):
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    tag = TagStep(id="tags", prompt="x")
-    schema_step = ImageCaptionStep(id="other", prompt="x", json_schema={"type": "object"})
-    pipeline = Pipeline(reply_prefix="The scene shows", steps=[tag, schema_step])
-    # Tag steps always run under a JSON-schema grammar, which forbids a prefill.
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    tag = TagsNode(id="tags")
+    schema_node = ImageNode(id="other", json_schema={"type": "object"})
+    pipeline = Pipeline(reply_prefix="The scene shows", nodes=[tag, schema_node])
+    # Tag nodes always run under a JSON-schema grammar, which forbids a prefill.
     assert runner.reply_prefix(pipeline, tag) is None
-    assert runner.reply_prefix(pipeline, schema_step) is None
+    assert runner.reply_prefix(pipeline, schema_node) is None
 
 
-def test_pipeline_system_prompt_applies_with_per_step_override(tmp_path: Path):
+def test_system_prompt_applies_with_per_node_override(tmp_path: Path):
     settings = _settings(tmp_path)
-    runner = PipelineRunner(_db(settings), settings, client=FakeClient())
-    plain = ImageCaptionStep(id="a", prompt="x")
-    custom = ImageCaptionStep(id="b", prompt="x", system_prompt="custom")
-    pipeline = Pipeline(system_prompt="pipeline-wide", steps=[plain, custom])
-    assert runner.effective_step(pipeline, plain).system_prompt == "pipeline-wide"
-    assert runner.effective_step(pipeline, custom).system_prompt == "custom"
-    assert runner.effective_step(Pipeline(steps=[plain]), plain).system_prompt is None
-
-
-def _user_text(call) -> str:
-    """Concatenated text parts of the user message (tags steps carry no images)."""
-
-    content = _user_content(call)
-    if isinstance(content, str):
-        return content
-    return "\n".join(part.get("text", "") for part in content if part.get("type") == "text")
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    plain = ImageNode(id="a")
+    custom = ImageNode(id="b", system_prompt="custom")
+    pipeline = Pipeline(system_prompt="pipeline-wide", nodes=[plain, custom])
+    assert runner.system_prompt(pipeline, plain) == "pipeline-wide"
+    assert runner.system_prompt(pipeline, custom) == "custom"
+    assert runner.system_prompt(Pipeline(nodes=[plain]), plain) is None
 
 
 def _user_content(call) -> list[dict]:
     """The user message (a trailing assistant prefill may follow it)."""
+
     return next(m for m in reversed(call["messages"]) if m["role"] == "user")["content"]
 
 
@@ -352,14 +325,12 @@ def _decode_image_part(call) -> bytes:
 
 
 @requires_ffmpeg
-async def test_image_step_sends_downscaled_frame(tmp_path: Path):
+async def test_image_node_sends_downscaled_frame(tmp_path: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(
-        Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x", max_pixels=128_000)])
-    )
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x", max_pixels=128_000))
     big = tmp_path / "big.jpg"
     subprocess.run(
         [
@@ -394,20 +365,20 @@ async def test_resize_budget_is_part_of_the_cache_key(tmp_path: Path, image_file
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient()
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
-    runner = PipelineRunner(db, replace(settings, image_max_pixels=512_000), client=client)
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
+    runner = GraphRunner(db, replace(settings, image_max_pixels=512_000), client=client)
     item = runner.ingest([image_file])[0]
     await runner.run_media(item.id)
     assert len(client.calls) == 1
-    # Same pipeline, different frame size: the old caption must not be reused.
-    runner = PipelineRunner(db, settings, client=client)
+    # Same graph, different frame size: the old caption must not be reused.
+    runner = GraphRunner(db, settings, client=client)
     await runner.run_media(item.id)
     assert len(client.calls) == 2
     db.close()
 
 
-class _FailsOnFirstStep(FakeClient):
-    """Raises for the first caption call, then behaves like FakeClient."""
+class _FailsOnFirstCall(FakeClient):
+    """Raises for the first call, then behaves like FakeClient."""
 
     async def chat(self, messages, **kwargs):
         if not self.calls:
@@ -417,223 +388,186 @@ class _FailsOnFirstStep(FakeClient):
 
 
 @requires_ffmpeg
-async def test_failing_step_keeps_other_steps(tmp_path: Path, image_file: Path):
+async def test_failing_node_keeps_the_others(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
-    runner = PipelineRunner(db, settings, client=_FailsOnFirstStep())
+    runner = GraphRunner(db, settings, client=_FailsOnFirstCall())
     db.set_pipeline(
         Pipeline(
-            steps=[
-                ImageCaptionStep(id="boom", prompt="x"),
-                ImageCaptionStep(id="fine", prompt="y"),
-            ]
-        )
-    )
-    item = runner.ingest([image_file])[0]
-    runner.prepare_media(item.id)
-    scene = db.list_scenes(item.id)[0]
-
-    with pytest.raises(PipelineError, match="boom: model exploded"):
-        await runner.caption_scene(item, scene, db.get_pipeline())
-
-    # The healthy step still landed, and the scene records what broke.
-    assert [caption.step_id for caption in db.get_captions(scene.id)] == ["fine"]
-    refreshed = db.get_scene(scene.id)
-    assert refreshed is not None and "boom: model exploded" in (refreshed.error or "")
-    db.close()
-
-
-@requires_ffmpeg
-async def test_tag_step(tmp_path: Path, image_file: Path):
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    db.upsert_tags([], replace=True)
-    from oznach.schemas import TagUpsert
-
-    db.upsert_tags([TagUpsert(name="night"), TagUpsert(name="bed")])
-    client = FakeClient(responses=[ChatResult(text='{"tags": ["night", "bed", "unknown"]}')])
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(
-        Pipeline(
-            steps=[
-                TagStep(
-                    id="tags",
-                    prompt="Allowed: {tag_list}",
-                    include_previous_captions=True,
-                )
-            ]
-        )
-    )
-    item = runner.ingest([image_file])[0]
-    await runner.run_media(item.id)
-    scene = db.list_scenes(item.id)[0]
-    tags = [tag.tag.name for tag in db.get_scene_tags(scene.id)]
-    assert tags == ["bed", "night"]
-    prompt = _user_content(client.calls[0])
-    assert "- night" in prompt
-    assert client.calls[0]["json_schema"]["type"] == "object"
-    db.close()
-
-
-@requires_ffmpeg
-async def test_media_scoped_tag_step_runs_once(tmp_path: Path, video_file: Path):
-    """One request for the whole media, fed every scene's captions."""
-
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    from oznach.schemas import TagUpsert
-
-    db.upsert_tags([TagUpsert(name="night"), TagUpsert(name="bed")])
-    pipeline = Pipeline(
-        scene_detection=SceneDetection(
-            enabled=True, threshold=0.1, min_scene_seconds=0.5, max_scene_seconds=1.0
-        ),
-        steps=[
-            ImageCaptionStep(id="describe", prompt="x"),
-            TagStep(
-                id="tags",
-                prompt="Captions:\n{captions}",
-                scope="media",
-                include_previous_captions=True,
-            ),
-        ],
-    )
-    db.set_pipeline(pipeline)
-    # Detect the scenes first so the scripted replies can line up with them.
-    planner = PipelineRunner(db, settings, client=FakeClient())
-    item = planner.ingest([video_file])[0]
-    planner.prepare_media(item.id)
-    scene_count = len(db.list_scenes(item.id))
-    client = FakeClient(
-        responses=[ChatResult(text=f"caption {index}") for index in range(scene_count)]
-        + [ChatResult(text='{"tags": ["night"]}')]
-    )
-    runner = PipelineRunner(db, settings, client=client)
-    await runner.run_media(item.id)
-
-    scenes = db.list_scenes(item.id)
-    assert len(scenes) > 1
-    tag_calls = [call for call in client.calls if "Scene " in _user_text(call)]
-    assert len(tag_calls) == 1, "the tag step must run once for the whole media"
-    prompt = _user_text(tag_calls[0])
-    assert prompt.count("Scene ") == len(scenes)
-    # Tags land on every scene, so per-scene views and exports still work.
-    for scene in scenes:
-        assert [tag.tag.name for tag in db.get_scene_tags(scene.id)] == ["night"]
-
-    # A second run is free: the caption hash is part of the media tag cache key.
-    calls_before = len(client.calls)
-    await runner.run_media(item.id)
-    assert len(client.calls) == calls_before
-    db.close()
-
-
-@requires_ffmpeg
-async def test_media_tag_prompt_is_trimmed_to_a_budget(tmp_path: Path, video_file: Path):
-    from oznach import runner as runner_mod
-
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    runner = PipelineRunner(db, settings, client=FakeClient())
-    item = runner.ingest([video_file])[0]
-    runner.prepare_media(item.id)
-    scenes = db.list_scenes(item.id)
-    for scene in scenes:
-        db.upsert_caption(
-            scene.id,
-            step_id="describe",
-            step_name="describe",
-            step_hash="h",
-            method="image",
-            prompt="p",
-            model="m",
-            text="x" * 4_000,
-        )
-    text = runner._media_captions_text(scenes, skip=set())
-    assert len(text) <= runner_mod.MEDIA_CAPTION_BUDGET + len(scenes) * 4
-    # Every scene still appears, so the model sees the whole clip's shape.
-    for scene in scenes:
-        assert f"Scene {scene.idx + 1} " in text
-    db.close()
-
-
-@requires_ffmpeg
-async def test_scene_caption_ignores_media_tag_steps(tmp_path: Path, image_file: Path):
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
-    pipeline = Pipeline(
-        steps=[
-            ImageCaptionStep(id="describe", prompt="x"),
-            TagStep(id="tags", prompt="x", scope="media"),
-        ]
-    )
-    db.set_pipeline(pipeline)
-    item = runner.ingest([image_file])[0]
-    await runner.run_media(item.id)
-    scene = db.list_scenes(item.id)[0]
-
-    # Re-captioning the scene alone must not fire the media-wide tag step.
-    calls_before = len(client.calls)
-    await runner.caption_scene(item, scene, pipeline, options=RunOptions(force=True))
-    assert len(client.calls) == calls_before + 1
-    assert runner.media_steps(pipeline)[0].id == "tags"
-    db.close()
-
-
-@requires_ffmpeg
-async def test_video_step_extracts_frames(tmp_path: Path, video_file: Path):
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(
-        Pipeline(
-            steps=[
-                VideoCaptionStep(id="video", prompt="describe", max_frames=3, max_clip_seconds=1.0)
+            nodes=[
+                LiteralNode(id="pa", text="first"),
+                LiteralNode(id="pb", text="second"),
+                ImageNode(id="a"),
+                ImageNode(id="b"),
             ],
-            scene_detection=SceneDetection(enabled=False),
+            edges=[E("pa", "a"), E("pb", "b")],
         )
     )
-    item = runner.ingest([video_file])[0]
-    assert item.kind is MediaKind.VIDEO
-    await runner.run_media(item.id)
-    scene = db.list_scenes(item.id)[0]
-    captions = db.get_captions(scene.id)
-    assert len(captions) == 1
-    images = [part for part in _user_content(client.calls[0]) if part["type"] == "image_url"]
-    assert len(images) == 3
-    db.close()
-
-
-@requires_ffmpeg
-async def test_failed_step_marks_scene_error(tmp_path: Path, image_file: Path):
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    client = FakeClient(responses=[ChatResult(text="")])
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
     item = runner.ingest([image_file])[0]
     stats = await runner.run_media(item.id)
     assert stats.failed == 1
     scene = db.list_scenes(item.id)[0]
-    assert scene.status.value == "error"
+    assert len(db.list_outputs(scene_id=scene.id)) == 1
+    assert db.get_scene(scene.id).status is SceneStatus.ERROR
     assert db.get_media(item.id).status is MediaStatus.ERROR
     db.close()
 
 
 @requires_ffmpeg
-async def test_cancel_stops_run(tmp_path: Path, image_file: Path):
+async def test_tag_node_and_sink(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient([("Pick the tags", '{"tags": ["bedroom", "night"]}')])
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                TemplateNode(id="tag_prompt", template="Pick the tags.\n{tag_list}\n{a}"),
+                TagsNode(id="tags", max_tags=5),
+                StoreTagsNode(id="store", allow_new=False),
+            ],
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "tag_prompt", to_port="a"),
+                E("tag_prompt", "tags"),
+                E("tags", "store", to_port="tags", from_port="tags"),
+            ],
+        )
+    )
+    item = runner.ingest([image_file])[0]
+    stats = await runner.run_media(item.id)
+    assert stats.failed == 0
+    scene = db.list_scenes(item.id)[0]
+    assert [tag.tag.name for tag in db.get_scene_tags(scene.id)] == ["bedroom", "night"]
+    tags_output = next(
+        o for o in db.list_outputs(scene_id=scene.id) if o.kind is OutputKind.TAGS
+    )
+    assert json.loads(tags_output.text) == ["bedroom", "night"]
+    # The vocabulary is filled in at render time.
+    assert "- bedroom" in client.calls[1]["prompt"]
+    db.close()
+
+
+@requires_ffmpeg
+async def test_media_level_tags_apply_to_every_scene(tmp_path: Path, video_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient([("Pick the tags", '{"tags": ["night"]}')])
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                CombineNode(id="block", max_chars=0),
+                TemplateNode(
+                    id="tag_prompt", template="Pick the tags for this video.\n{tag_list}\n{a}"
+                ),
+                TagsNode(id="tags", max_tags=5),
+                StoreTagsNode(id="store"),
+            ],
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "block", to_port="items"),
+                E("block", "tag_prompt", to_port="a"),
+                E("tag_prompt", "tags"),
+                E("tags", "store", to_port="tags", from_port="tags"),
+            ],
+        )
+    )
+    item = runner.ingest([video_file])[0]
+    scenes = runner.prepare_media(item.id).scene_count
+    assert scenes >= 2
+    stats = await runner.run_media(item.id)
+    assert stats.failed == 0
+    all_scenes = db.list_scenes(item.id)
+    for scene in all_scenes:
+        assert [tag.tag.name for tag in db.get_scene_tags(scene.id)] == ["night"]
+    # One tag request for the whole media item, not one per scene.
+    assert len([call for call in client.calls if "Pick the tags" in call["prompt"]]) == 1
+    db.close()
+
+
+@requires_ffmpeg
+async def test_combine_trims_to_the_budget(tmp_path: Path, video_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient(default="x" * 400)
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                CombineNode(id="block", max_chars=300),
+                TemplateNode(id="tag_prompt", template="tags\n{tag_list}\n{a}"),
+                TagsNode(id="tags"),
+            ],
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "block", to_port="items"),
+                E("block", "tag_prompt", to_port="a"),
+                E("tag_prompt", "tags"),
+            ],
+        )
+    )
+    item = runner.ingest([video_file])[0]
+    await runner.run_media(item.id)
+    # The combined block is an in-memory value, so read it back through the
+    # tag prompt that consumed it.
+    tag_call = next(call for call in client.calls if call["prompt"].startswith("tags\n"))
+    # The vocabulary comes first; the combined block is everything after it.
+    block = tag_call["prompt"].split("\n- ", 1)[1].rsplit("\n", 1)[-1]
+    assert "…" in tag_call["prompt"]
+    assert len(block) <= 300
+    db.close()
+
+
+@requires_ffmpeg
+async def test_video_node_extracts_frames(tmp_path: Path, video_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient()
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(VideoNode, prompt_text="x", max_frames=3))
+    item = runner.ingest([video_file])[0]
+    await runner.run_media(item.id)
+    images = [p for p in _user_content(client.calls[0]) if p["type"] == "image_url"]
+    assert len(images) == 3
+    db.close()
+
+
+@requires_ffmpeg
+async def test_failed_node_marks_scene_error(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    runner = GraphRunner(db, settings, client=_FailsOnFirstCall())
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
     item = runner.ingest([image_file])[0]
+    stats = await runner.run_media(item.id)
+    assert stats.failed == 1
+    assert "model exploded" in stats.errors[0]
+    scene = db.list_scenes(item.id)[0]
+    assert db.get_scene(scene.id).status is SceneStatus.ERROR
+    db.close()
+
+
+@requires_ffmpeg
+async def test_cancel_stops_run(tmp_path: Path, video_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = FakeClient()
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
+    item = runner.ingest([video_file])[0]
+    runner.prepare_media(item.id)
     runner.cancel()
     stats = await runner.run_media(item.id)
-    assert stats.captions == 0
+    assert client.calls == []
+    assert stats.failed == 0
+    assert db.get_media(item.id).status is MediaStatus.READY
     db.close()
 
 
@@ -641,200 +575,306 @@ async def test_cancel_stops_run(tmp_path: Path, image_file: Path):
 async def test_run_over_all_media(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
-    runner = PipelineRunner(db, settings, client=FakeClient())
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    runner = GraphRunner(db, settings, client=FakeClient())
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
     runner.ingest([image_file])
+    runner.ingest([image_file])  # same path: one media item
     stats = await runner.run()
     assert stats.media == 1
-    assert stats.captions == 1
+    assert stats.failed == 0
     db.close()
 
 
-# ------------------------------------------------------ truncation handling
-def test_extra_body_empty_by_default(tmp_path: Path):
+@requires_ffmpeg
+async def test_run_scene_touches_one_scene(tmp_path: Path, video_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
-    runner = PipelineRunner(db, settings, client=FakeClient())
-    assert runner._extra_body(ImageCaptionStep(id="a", prompt="x")) is None
+    client = FakeClient()
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
+    item = runner.ingest([video_file])[0]
+    runner.prepare_media(item.id)
+    scenes = db.list_scenes(item.id)
+    await runner.run_scene(item, scenes[1], db.get_pipeline())
+    assert len(client.calls) == 1
+    assert db.list_outputs(scene_id=scenes[0].id) == []
+    assert len(db.list_outputs(scene_id=scenes[1].id)) == 1
     db.close()
 
 
-def test_extra_body_disables_thinking_when_enabled(tmp_path: Path):
-    from dataclasses import replace
+# ------------------------------------------------------- graph-level behaviour
+@requires_ffmpeg
+async def test_fan_out_runs_the_model_once(tmp_path: Path, image_file: Path):
+    """One caption feeding two consumers must be one model call, not two."""
 
-    settings = replace(_settings(tmp_path), disable_thinking=True)
-    db = _db(settings)
-    runner = PipelineRunner(db, settings, client=FakeClient())
-    step = ImageCaptionStep(id="a", prompt="x")
-    assert runner._extra_body(step) == {"chat_template_kwargs": {"enable_thinking": False}}
-    db.close()
-
-
-def test_extra_body_step_override(tmp_path: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
-    runner = PipelineRunner(db, settings, client=FakeClient())
-    step = ImageCaptionStep(
-        id="a",
-        prompt="x",
-        extra_body={
-            "chat_template_kwargs": {"enable_thinking": True, "foo": "bar"},
-            "custom": 1,
-        },
+    client = RouterClient()
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                TemplateNode(id="tpl", template="Pick the tags.\n{tag_list}\n{a}"),
+                TagsNode(id="tags", max_tags=3),
+                CombineNode(id="block"),
+            ],
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "tpl", to_port="a"),
+                E("describe", "block", to_port="items"),
+                E("tpl", "tags"),
+            ],
+        )
     )
-    assert runner._extra_body(step) == {
-        "chat_template_kwargs": {"enable_thinking": True, "foo": "bar"},
-        "custom": 1,
-    }
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    caption_calls = [call for call in client.calls if call["prompt"] == "describe"]
+    assert len(caption_calls) == 1
     db.close()
 
 
+@requires_ffmpeg
+async def test_media_title_from_filename_and_captions(tmp_path: Path, image_file: Path):
+    """The acceptance example: a media-level node fed by an aggregate block."""
+
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient(
+        [
+            ("Write a title", "Red Room Opening"),
+            ("describe", "a red frame"),
+        ]
+    )
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                CombineNode(id="block"),
+                TemplateNode(
+                    id="title_prompt", template="Write a title.\nFile: {media_name}\n\n{a}"
+                ),
+                PromptNode(id="title"),
+                StoreFieldNode(id="store_title", field="title"),
+            ],
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "block", to_port="items"),
+                E("block", "title_prompt", to_port="a"),
+                E("title_prompt", "title"),
+                E("title", "store_title", to_port="value"),
+            ],
+        )
+    )
+    item = runner.ingest([image_file])[0]
+    stats = await runner.run_media(item.id)
+    assert stats.failed == 0
+    detail = db.get_media_detail(item.id)
+    assert detail.title == "Red Room Opening"
+    assert [o.node_id for o in detail.outputs] == ["title"]
+    title_call = next(call for call in client.calls if "Write a title" in call["prompt"])
+    assert f"File: {image_file.name}" in title_call["prompt"]
+    assert "a red frame" in title_call["prompt"]
+    db.close()
+
+
+@requires_ffmpeg
+async def test_editing_a_media_node_only_reruns_that_node(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient()
+    runner = GraphRunner(db, settings, client=client)
+    pipeline = Pipeline(
+        nodes=[
+            LiteralNode(id="caption_prompt", text="describe"),
+            ImageNode(id="describe"),
+            CombineNode(id="block"),
+            TemplateNode(id="title_prompt", template="Title it:\n{a}"),
+            PromptNode(id="title"),
+        ],
+        edges=[
+            E("caption_prompt", "describe"),
+            E("describe", "block", to_port="items"),
+            E("block", "title_prompt", to_port="a"),
+            E("title_prompt", "title"),
+        ],
+    )
+    db.set_pipeline(pipeline)
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    assert len(client.calls) == 2
+
+    # Rewriting the title prompt invalidates the title and nothing upstream.
+    edited = pipeline.model_copy(deep=True)
+    for node in edited.nodes:
+        if node.id == "title_prompt":
+            node.template = "Give me a title:\n{a}"
+    db.set_pipeline(edited)
+    client.calls.clear()
+    await runner.run_media(item.id)
+    assert len(client.calls) == 1
+    assert client.calls[0]["prompt"].startswith("Give me a title:")
+    db.close()
+
+
+@requires_ffmpeg
+async def test_changing_a_caption_prompt_reruns_the_chain(tmp_path: Path, image_file: Path):
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient()
+    runner = GraphRunner(db, settings, client=client)
+    pipeline = Pipeline(
+        nodes=[
+            LiteralNode(id="caption_prompt", text="describe"),
+            ImageNode(id="describe"),
+            CombineNode(id="block"),
+            TemplateNode(id="title_prompt", template="Title:\n{a}"),
+            PromptNode(id="title"),
+        ],
+        edges=[
+            E("caption_prompt", "describe"),
+            E("describe", "block", to_port="items"),
+            E("block", "title_prompt", to_port="a"),
+            E("title_prompt", "title"),
+        ],
+    )
+    db.set_pipeline(pipeline)
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    client.calls.clear()
+
+    edited = pipeline.model_copy(deep=True)
+    for node in edited.nodes:
+        if node.id == "caption_prompt":
+            node.text = "describe it differently"
+    db.set_pipeline(edited)
+    await runner.run_media(item.id)
+    assert [call["prompt"] for call in client.calls] == [
+        "describe it differently",
+        "Title:\nScene 1 (0.0s-0.0s):\na detailed caption",
+    ]
+    db.close()
+
+
+# --------------------------------------------------------------- truncation
 @requires_ffmpeg
 async def test_truncated_image_caption_retries_with_more_tokens(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
     client = FakeClient(
         responses=[
-            ChatResult(text="cut", finish_reason="length"),
-            ChatResult(text="complete", finish_reason="stop"),
+            ChatResult(text="cut", model="fake", finish_reason="length"),
+            ChatResult(text="complete", model="fake", finish_reason="stop"),
         ]
     )
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x", max_tokens=100)]))
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x", max_tokens=64))
     item = runner.ingest([image_file])[0]
     await runner.run_media(item.id)
     assert len(client.calls) == 2
-    assert client.calls[0]["max_tokens"] == 100
-    assert client.calls[1]["max_tokens"] == 200
-    caption = db.get_captions(db.list_scenes(item.id)[0].id)[0]
-    assert caption.text == "complete"
-    assert caption.finish_reason == "stop"
+    assert client.calls[1]["max_tokens"] == 128
+    assert db.list_outputs(scene_id=db.list_scenes(item.id)[0].id)[0].text == "complete"
     db.close()
 
 
 @requires_ffmpeg
 async def test_truncated_video_caption_retries_with_fewer_frames(tmp_path: Path, video_file: Path):
-    settings = _settings(tmp_path)
+    # One scene at a time: the response queue is shared, so a second scene
+    # would interleave its calls with the retry under test.
+    settings = _settings(tmp_path, concurrency=1)
     db = _db(settings)
     client = FakeClient(
         responses=[
-            ChatResult(text="cut", finish_reason="length"),
-            ChatResult(text="complete", finish_reason="stop"),
+            ChatResult(
+                text="cut", model="fake", finish_reason="length", usage={"prompt_tokens": 3000}
+            ),
+            ChatResult(text="complete", model="fake", finish_reason="stop"),
         ]
     )
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(
-        Pipeline(
-            steps=[
-                VideoCaptionStep(
-                    id="video",
-                    prompt="x",
-                    max_frames=4,
-                    max_clip_seconds=1.0,
-                )
-            ],
-            scene_detection=SceneDetection(enabled=False),
-        )
-    )
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(one_node_graph(VideoNode, prompt_text="x", max_frames=4))
     item = runner.ingest([video_file])[0]
     await runner.run_media(item.id)
-    assert len(client.calls) == 2
-    first = [p for p in _user_content(client.calls[0]) if p["type"] == "image_url"]
-    second = [p for p in _user_content(client.calls[1]) if p["type"] == "image_url"]
-    assert len(first) == 4
-    assert len(second) == 2
-    caption = db.get_captions(db.list_scenes(item.id)[0].id)[0]
-    assert caption.text == "complete"
+    first_images = [p for p in _user_content(client.calls[0]) if p["type"] == "image_url"]
+    second_images = [p for p in _user_content(client.calls[1]) if p["type"] == "image_url"]
+    assert len(first_images) == 4
+    assert len(second_images) == 2
     db.close()
+
+
+class _TruncatedTagsClient(RouterClient):
+    """Answers captions normally, but needs a bigger budget for tags."""
+
+    def __init__(self) -> None:
+        super().__init__([("Pick the tags", '{"tags": ["night"]}')])
+
+    async def chat(self, messages, **kwargs):
+        text = user_text(messages)
+        if "Pick the tags" in text and kwargs.get("max_tokens", 0) < 128:
+            self.calls.append({"messages": messages, "prompt": text, **kwargs})
+            return ChatResult(text="not json", model="fake", finish_reason="length")
+        return await super().chat(messages, **kwargs)
 
 
 @requires_ffmpeg
 async def test_truncated_tags_retry(tmp_path: Path, image_file: Path):
     settings = _settings(tmp_path)
     db = _db(settings)
-    db.upsert_tags([], replace=True)
-    from oznach.schemas import TagUpsert
-
-    db.upsert_tags([TagUpsert(name="night")])
-    client = FakeClient(
-        responses=[
-            ChatResult(text='{"tags": ["night"', finish_reason="length"),
-            ChatResult(text='{"tags": ["night"]}', finish_reason="stop"),
-        ]
-    )
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(Pipeline(steps=[TagStep(id="tags", prompt="x", max_tokens=50)]))
-    item = runner.ingest([image_file])[0]
-    await runner.run_media(item.id)
-    assert len(client.calls) == 2
-    assert client.calls[1]["max_tokens"] == 100
-    scene = db.list_scenes(item.id)[0]
-    assert [tag.tag.name for tag in db.get_scene_tags(scene.id)] == ["night"]
-    db.close()
-
-
-@requires_ffmpeg
-async def test_truncated_image_caption_retries_until_complete(tmp_path: Path, image_file: Path):
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    client = FakeClient(
-        responses=[
-            ChatResult(text="cut1", finish_reason="length"),
-            ChatResult(text="cut2", finish_reason="length"),
-            ChatResult(text="complete", finish_reason="stop"),
-        ]
-    )
-    runner = PipelineRunner(db, settings, client=client)
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x", max_tokens=512)]))
-    item = runner.ingest([image_file])[0]
-    await runner.run_media(item.id)
-    assert [call["max_tokens"] for call in client.calls] == [512, 1024, 2048]
-    caption = db.get_captions(db.list_scenes(item.id)[0].id)[0]
-    assert caption.text == "complete"
-    assert caption.finish_reason == "stop"
-    db.close()
-
-
-@requires_ffmpeg
-async def test_video_truncation_reduces_frames_then_tokens(tmp_path: Path, video_file: Path):
-    settings = _settings(tmp_path)
-    db = _db(settings)
-    client = FakeClient(
-        responses=[
-            ChatResult(
-                text="cut",
-                finish_reason="length",
-                usage={"prompt_tokens": 3900},
-            ),
-            ChatResult(
-                text="cut",
-                finish_reason="length",
-                usage={"prompt_tokens": 2000},
-            ),
-            ChatResult(text="complete", finish_reason="stop"),
-        ]
-    )
-    runner = PipelineRunner(db, settings, client=client)
+    client = _TruncatedTagsClient()
+    runner = GraphRunner(db, settings, client=client)
     db.set_pipeline(
         Pipeline(
-            steps=[
-                VideoCaptionStep(
-                    id="video",
-                    prompt="x",
-                    max_frames=8,
-                    max_tokens=512,
-                    max_clip_seconds=1.0,
-                )
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                TemplateNode(id="tag_prompt", template="Pick the tags.\n{tag_list}\n{a}"),
+                TagsNode(id="tags", max_tokens=64),
             ],
-            scene_detection=SceneDetection(enabled=False),
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "tag_prompt", to_port="a"),
+                E("tag_prompt", "tags"),
+            ],
         )
     )
-    item = runner.ingest([video_file])[0]
+    item = runner.ingest([image_file])[0]
     await runner.run_media(item.id)
-    frame_counts = [
-        len([part for part in _user_content(call) if part["type"] == "image_url"])
-        for call in client.calls
-    ]
-    assert frame_counts == [8, 4, 4]
-    assert [call["max_tokens"] for call in client.calls] == [512, 512, 1024]
+    assert len(client.calls) == 3
+    assert client.calls[2]["max_tokens"] == 128
+    scene_outputs = db.list_outputs(scene_id=db.list_scenes(item.id)[0].id)
+    tagged = next(o for o in scene_outputs if o.kind is OutputKind.TAGS)
+    assert json.loads(tagged.text) == ["night"]
     db.close()
+
+
+def test_plan_units_counts_scene_fan_out():
+    pipeline = Pipeline(
+        nodes=[
+            LiteralNode(id="prompt", text="x"),
+            ImageNode(id="describe"),
+            CombineNode(id="block"),
+            PromptNode(id="title"),
+            TemplateNode(id="tpl", template="{a}"),
+        ],
+        edges=[
+            E("prompt", "describe"),
+            E("describe", "block", to_port="items"),
+            E("block", "tpl", to_port="a"),
+            E("tpl", "title"),
+        ],
+    )
+    scenes = [
+        type("S", (), {"id": index})()  # plan_units only needs len()
+        for index in range(3)
+    ]
+    # 4 nodes at scene level (prompt, describe, block? no: block is media) ...
+    levels = pipeline.levels()
+    assert levels["block"] is NodeLevel.media
+    expected = sum(
+        3 if levels[node.id] is NodeLevel.scene else 1 for node in pipeline.enabled_nodes
+    )
+    assert plan_units(pipeline, scenes) == expected  # type: ignore[arg-type]
+    assert plan_units(pipeline, scenes, RunOptions(node_ids=["title"])) == 1  # type: ignore[arg-type]

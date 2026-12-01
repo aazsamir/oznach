@@ -6,8 +6,8 @@ from pathlib import Path
 from oznach.db import Database
 from oznach.jobs import JobManager
 from oznach.llamacpp import ChatResult
-from oznach.runner import PipelineRunner
-from oznach.schemas import ImageCaptionStep, JobKind, JobStatus, MediaKind, Pipeline
+from oznach.runner import GraphRunner
+from oznach.schemas import Edge, ImageNode, JobKind, JobStatus, LiteralNode, MediaKind, Pipeline
 from tests.conftest import FakeClient, make_settings, requires_ffmpeg
 
 
@@ -15,13 +15,18 @@ def _setup(tmp_path: Path):
     settings = make_settings(tmp_path)
     settings.ensure_dirs()
     db = Database(settings.resolved_db_path)
-    db.set_pipeline(Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")]))
+    db.set_pipeline(
+        Pipeline(
+            nodes=[LiteralNode(id="prompt", text="x"), ImageNode(id="describe")],
+            edges=[Edge(**{"from": "prompt", "to": "describe", "to_port": "prompt"})],
+        )
+    )
     return settings, db
 
 
 def _factory(client: FakeClient):
     def factory(db, settings, on_progress=None):
-        return PipelineRunner(db, settings, client=client, on_progress=on_progress)
+        return GraphRunner(db, settings, client=client, on_progress=on_progress)
 
     return factory
 
@@ -76,14 +81,14 @@ async def test_run_job(tmp_path: Path, image_file: Path):
     settings, db = _setup(tmp_path)
     client = FakeClient()
     manager = JobManager(db, settings, runner_factory=_factory(client))
-    runner = PipelineRunner(db, settings, client=client)
+    runner = GraphRunner(db, settings, client=client)
     item = runner.ingest([image_file])[0]
 
     job = await manager.submit(JobKind.RUN, {"media_ids": [item.id]})
     finished = await manager.wait(job.id)
     assert finished.status is JobStatus.DONE
     assert finished.done == 1
-    assert db.get_captions(db.list_scenes(item.id)[0].id)
+    assert db.list_outputs(scene_id=db.list_scenes(item.id)[0].id)
     await manager.shutdown()
     db.close()
 
@@ -93,10 +98,11 @@ async def test_caption_media_job(tmp_path: Path, image_file: Path):
     settings, db = _setup(tmp_path)
     client = FakeClient()
     manager = JobManager(db, settings, runner_factory=_factory(client))
-    runner = PipelineRunner(db, settings, client=client)
+    runner = GraphRunner(db, settings, client=client)
     item = runner.ingest([image_file])[0]
-    # Three scenes for one image: captions are stubbed, so the frames do not
-    # need to exist. Job progress must cover scenes * steps units.
+    # Three scenes for one image: the model is stubbed, so the frames do not
+    # need to exist. Progress counts node evaluations: one literal plus one
+    # caption node per scene.
     db.replace_scenes(item.id, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
     scenes = db.list_scenes(item.id)
     assert len(scenes) == 3
@@ -105,8 +111,8 @@ async def test_caption_media_job(tmp_path: Path, image_file: Path):
     assert job.total == 0  # only known once the run starts
     finished = await manager.wait(job.id)
     assert finished.status is JobStatus.DONE
-    assert (finished.done, finished.total, finished.failed) == (3, 3, 0)
-    assert all(db.get_captions(scene.id) for scene in scenes)
+    assert (finished.done, finished.total, finished.failed) == (4, 4, 0)
+    assert all(db.list_outputs(scene_id=scene.id) for scene in scenes)
     await manager.shutdown()
     db.close()
 
@@ -121,10 +127,13 @@ class _SlowClient(FakeClient):
 
 @requires_ffmpeg
 async def test_cancel_caption_media_job(tmp_path: Path, image_file: Path):
+    from dataclasses import replace
+
     settings, db = _setup(tmp_path)
+    settings = replace(settings, concurrency=1)
     client = _SlowClient()
     manager = JobManager(db, settings, runner_factory=_factory(client))
-    runner = PipelineRunner(db, settings, client=client)
+    runner = GraphRunner(db, settings, client=client)
     item = runner.ingest([image_file])[0]
     db.replace_scenes(item.id, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
     scenes = db.list_scenes(item.id)
@@ -136,8 +145,8 @@ async def test_cancel_caption_media_job(tmp_path: Path, image_file: Path):
     finished = await manager.wait(job.id)
     assert finished.status is JobStatus.CANCELLED
     assert 0 < finished.done < finished.total
-    assert db.get_captions(scenes[0].id)
-    assert not db.get_captions(scenes[-1].id)
+    assert db.list_outputs(scene_id=scenes[0].id)
+    assert not db.list_outputs(scene_id=scenes[-1].id)
     await manager.shutdown()
     db.close()
 
@@ -158,7 +167,7 @@ async def test_ingest_job(tmp_path: Path, image_file: Path):
 async def test_prepare_job(tmp_path: Path, image_file: Path):
     settings, db = _setup(tmp_path)
     manager = JobManager(db, settings, runner_factory=_factory(FakeClient()))
-    runner = PipelineRunner(db, settings, client=FakeClient())
+    runner = GraphRunner(db, settings, client=FakeClient())
     item = runner.ingest([image_file])[0]
     job = await manager.submit(JobKind.PREPARE, {"media_ids": [item.id]})
     finished = await manager.wait(job.id)
@@ -179,7 +188,7 @@ async def test_cancel_job(tmp_path: Path, image_file: Path):
     settings, db = _setup(tmp_path)
     client = SlowClient()
     manager = JobManager(db, settings, runner_factory=_factory(client))
-    runner = PipelineRunner(db, settings, client=client)
+    runner = GraphRunner(db, settings, client=client)
     items = [runner.ingest([image_file])[0] for _ in range(3)]
     job = await manager.submit(JobKind.RUN, {"media_ids": [item.id for item in items]})
     await asyncio.sleep(0.02)

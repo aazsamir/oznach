@@ -1,8 +1,23 @@
 """The captioning engine.
 
-:class:`PipelineRunner` turns a media item into scenes and captions by walking
-the user-editable pipeline. It is transport agnostic: the CLI and the API both
-call into it, and tests inject a fake llama.cpp client.
+:class:`GraphRunner` turns a media item into scenes and node outputs by walking
+the user-editable graph. It is transport agnostic: the CLI and the API both call
+into it, and tests inject a fake llama.cpp client.
+
+The evaluator is a memoised walk, not a scheduler. ``value(node, scene)``
+resolves its inputs first (concurrently), hashes them together with the node's
+own config, and returns the cached row when the hash has been seen before. A
+node's *level* decides how many subjects it is evaluated for:
+
+``run``
+    once, whatever the media (literals, prompts-as-constants)
+``media``
+    once per media item (a title, a whole-video tag call)
+``scene``
+    once per scene, with automatic fan-out and a shared concurrency limit
+
+``combine`` is the only node that crosses from scene to media: it collects every
+scene's value into one block.
 """
 
 from __future__ import annotations
@@ -23,18 +38,27 @@ from .config import Settings
 from .db import Database
 from .llamacpp import ChatResult, LlamaClient, build_messages, image_to_data_url
 from .schemas import (
-    CaptionStep,
-    ImageCaptionStep,
+    CombineNode,
+    GraphNode,
+    ImageNode,
+    LiteralNode,
     MediaItem,
     MediaKind,
     MediaStatus,
+    NodeLevel,
+    Output,
+    OutputKind,
     Pipeline,
+    PromptNode,
     Scene,
     SceneDetection,
     SceneStatus,
-    TagStep,
-    VideoCaptionStep,
-    step_cache_key,
+    StoreFieldNode,
+    StoreTagsNode,
+    TagsNode,
+    TemplateNode,
+    VideoNode,
+    node_cache_key,
 )
 
 log = logging.getLogger(__name__)
@@ -42,11 +66,6 @@ log = logging.getLogger(__name__)
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
-
-# A media-wide tag step puts every scene's captions in one request, so long
-# videos can outgrow the model's context window. Past this many characters the
-# blocks are trimmed evenly, keeping every scene represented.
-MEDIA_CAPTION_BUDGET = 12_000
 
 
 class PipelineError(RuntimeError):
@@ -64,7 +83,8 @@ class RunOptions:
     """Knobs for a single run."""
 
     force: bool = False
-    step_ids: list[str] | None = None
+    #: Restrict the run to these nodes (a sink and its dependencies, typically).
+    node_ids: list[str] | None = None
     limit: int | None = None
     concurrency: int | None = None
 
@@ -73,17 +93,30 @@ class RunOptions:
 class RunStats:
     media: int = 0
     scenes: int = 0
-    captions: int = 0
-    skipped: int = 0
+    nodes: int = 0
+    cached: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class Value:
+    """What flows along an edge."""
+
+    node_id: str
+    level: NodeLevel
+    hash: str
+    text: str = ""
+    kind: OutputKind = OutputKind.VALUE
+    tags: list[tuple[str, float | None]] | None = None
+    output: Output | None = None
 
 
 def render_prompt(template: str, values: dict[str, Any]) -> str:
     """Replace ``{placeholders}`` without touching other braces.
 
-    Prompts frequently contain JSON examples, so plain ``str.format`` would be
-    a footgun. Only known keys are substituted; anything else is left alone.
+    Prompts frequently contain JSON examples, so plain ``str.format`` would be a
+    footgun. Only known keys are substituted; anything else is left alone.
     """
 
     def substitute(match: re.Match[str]) -> str:
@@ -96,6 +129,23 @@ def render_prompt(template: str, values: dict[str, Any]) -> str:
         return str(value)
 
     return _PLACEHOLDER_RE.sub(substitute, template)
+
+
+def format_label(template: str, **values: Any) -> str:
+    """``str.format`` for the tiny label templates (``{start:.1f}s`` etc.).
+
+    Missing keys are left untouched instead of raising, so a label written for
+    one node type does not explode on another.
+    """
+
+    class _Safe(dict[str, Any]):
+        def __missing__(self, key: str) -> str:
+            return "{" + key + "}"
+
+    try:
+        return template.format_map(_Safe(values))
+    except (ValueError, IndexError):
+        return template
 
 
 def _extract_json(text: str) -> Any:
@@ -146,7 +196,7 @@ def parse_tags(
     min_confidence: float,
     limit: int,
 ) -> list[tuple[str, float | None]]:
-    """Turn a tag-step response into ``(name, confidence)`` pairs."""
+    """Turn a tag response into ``(name, confidence)`` pairs."""
 
     payload = _extract_json(text)
     if isinstance(payload, dict):
@@ -185,8 +235,28 @@ def parse_tags(
     return out
 
 
-class PipelineRunner:
-    """Executes a pipeline over media items."""
+def plan_units(
+    pipeline: Pipeline, scenes: Sequence[Scene], options: RunOptions | None = None
+) -> int:
+    """How many node evaluations a run over ``scenes`` will attempt.
+
+    Used to set a job's ``total`` before a step runs, so progress bars move
+    from the first request instead of jumping when the run ends.
+    """
+
+    options = options or RunOptions()
+    levels = pipeline.levels()
+    total = 0
+    for node in pipeline.enabled_nodes:
+        if options.node_ids is not None and node.id not in options.node_ids:
+            continue
+        level = levels[node.id]
+        total += len(scenes) if level is NodeLevel.scene else 1
+    return total
+
+
+class GraphRunner:
+    """Executes a pipeline graph over media items."""
 
     def __init__(
         self,
@@ -355,11 +425,7 @@ class PipelineRunner:
         if (
             not force
             and item.scene_count > 0
-            and item.status
-            in (
-                MediaStatus.READY,
-                MediaStatus.DONE,
-            )
+            and item.status in (MediaStatus.READY, MediaStatus.DONE)
         ):
             return item
 
@@ -405,45 +471,18 @@ class PipelineRunner:
             self.db.update_scene(scene.id, keyframe=str(dest))
 
     # -- frames ------------------------------------------------------------
-    def _image_limits(self, step: CaptionStep) -> tuple[int | None, int | None]:
-        """Effective ``(max_side, max_pixels)`` for a step.
+    def _image_limits(self, node: ImageNode | VideoNode) -> tuple[int | None, int | None]:
+        """Effective ``(max_side, max_pixels)`` for a node.
 
-        Per-step values win; unset ones fall back to the settings, and 0 means
+        Per-node values win; unset ones fall back to the settings, and 0 means
         "no cap" in both places.
         """
-        max_side = step.max_side if step.max_side is not None else self.settings.max_side
+
+        max_side = node.max_side if node.max_side is not None else self.settings.max_side
         max_pixels = (
-            step.max_pixels if step.max_pixels is not None else self.settings.image_max_pixels
+            node.max_pixels if node.max_pixels is not None else self.settings.image_max_pixels
         )
         return (max_side or None), (max_pixels or None)
-
-    def reply_prefix(self, pipeline: Pipeline, step: CaptionStep) -> str | None:
-        """The assistant prefill for a step.
-
-        Comes from the pipeline. Steps that run under a JSON-schema grammar (tag
-        steps, or any step with its own ``json_schema``) never get one:
-        llama.cpp rejects a prefill together with a grammar with HTTP 400.
-        """
-        if step.type == "tags" or step.json_schema is not None:
-            return None
-        return pipeline.reply_prefix or None
-
-    def effective_step(self, pipeline: Pipeline, step: CaptionStep) -> CaptionStep:
-        """Bake the pipeline-wide defaults and the resize budget into the step.
-
-        The cache key is a hash of the step, so this also makes a change of
-        ``image_max_pixels`` or the pipeline's ``system_prompt`` invalidate
-        captions produced under the old values.
-        """
-        updates: dict[str, Any] = {}
-        system_prompt = step.system_prompt or pipeline.system_prompt
-        if system_prompt != step.system_prompt:
-            updates["system_prompt"] = system_prompt
-        if step.type in ("image", "video"):
-            max_side, max_pixels = self._image_limits(step)
-            updates["max_side"] = max_side
-            updates["max_pixels"] = max_pixels
-        return step.model_copy(update=updates) if updates else step
 
     def frame_for_position(
         self,
@@ -467,25 +506,25 @@ class PipelineRunner:
             item.path, timestamp, dest, max_side=max_side, max_pixels=max_pixels
         )
 
-    def frames_for_video(self, item: MediaItem, scene: Scene, step: VideoCaptionStep) -> list[Path]:
+    def frames_for_video(self, item: MediaItem, scene: Scene, node: VideoNode) -> list[Path]:
         if item.kind is MediaKind.IMAGE:
-            return self._image_frames(item, step)
-        tag = media_mod.scale_tag(step.max_side, step.max_pixels)
-        clip_end = min(scene.end, scene.start + step.max_clip_seconds)
-        name = f"{scene.idx:04d}_{step.max_clip_seconds:g}_{step.max_frames}"
+            return [self._image_frame(item, node.max_side, node.max_pixels)]
+        tag = media_mod.scale_tag(node.max_side, node.max_pixels)
+        clip_end = min(scene.end, scene.start + node.max_clip_seconds)
+        name = f"{scene.idx:04d}_{node.max_clip_seconds:g}_{node.max_frames}"
         folder = f"{name}_{tag}" if tag else name
         cache_dir = self.settings.artifacts_dir / "frames" / str(item.id) / folder
         existing = sorted(cache_dir.glob("frame_*.jpg")) if cache_dir.exists() else []
-        if len(existing) == step.max_frames:
+        if len(existing) == node.max_frames:
             return existing
         return media_mod.extract_frames(
             item.path,
             scene.start,
             clip_end,
-            step.max_frames,
+            node.max_frames,
             cache_dir,
-            max_side=step.max_side,
-            max_pixels=step.max_pixels,
+            max_side=node.max_side,
+            max_pixels=node.max_pixels,
         )
 
     def _image_frame(self, item: MediaItem, max_side: int | None, max_pixels: int | None) -> Path:
@@ -504,216 +543,42 @@ class PipelineRunner:
             return dest
         return media_mod.resize_image(item.path, dest, max_side=max_side, max_pixels=max_pixels)
 
-    def _image_frames(self, item: MediaItem, step: VideoCaptionStep) -> list[Path]:
-        """A still image feeding a video step: one frame, one sample."""
-
-        return [self._image_frame(item, step.max_side, step.max_pixels)]
-
-    # -- prompts -----------------------------------------------------------
-    def _tag_vocabulary(self) -> list[str]:
-        return [tag.name for tag in self.db.list_tags(enabled_only=True, limit=5000)]
-
-    def _media_captions_text(self, scenes: Sequence[Scene], skip: set[str]) -> str:
-        """All scenes' captions, labelled, for a media-wide tag step.
-
-        Captions produced by media-scope steps are skipped: otherwise the tag
-        step would read its own previous output and never hit the cache again.
-        """
-
-        blocks: list[str] = []
-        for scene in scenes:
-            text = self._scene_captions_text(scene.id, skip=skip)
-            if not text:
-                continue
-            blocks.append(f"Scene {scene.idx + 1} ({scene.start:.1f}s-{scene.end:.1f}s):\n{text}")
-        total = sum(len(block) for block in blocks)
-        if total > MEDIA_CAPTION_BUDGET and blocks:
-            share = MEDIA_CAPTION_BUDGET // len(blocks)
-            log.warning(
-                "media tag prompt is %d chars; trimming each scene to %d to stay in context",
-                total,
-                share,
-            )
-            blocks = [
-                block if len(block) <= share else block[: max(0, share - 1)].rstrip() + "…"
-                for block in blocks
-            ]
-        return "\n\n".join(blocks)
-
-    def _scene_captions_text(self, scene_id: int, *, skip: set[str] | None = None) -> str:
-        captions = [
-            caption
-            for caption in self.db.get_captions(scene_id)
-            if not skip or caption.step_id not in skip
-        ]
-        if not captions:
-            return ""
-        lines = []
-        for caption in captions:
-            label = caption.step_name or caption.step_id
-            lines.append(f"- {label}: {caption.text}")
-        return "\n".join(lines)
-
-    def _prompt_values(
-        self,
-        item: MediaItem,
-        scene: Scene,
-        step: CaptionStep,
-        tags: list[str],
-        *,
-        captions: str | None = None,
-    ) -> dict[str, Any]:
-        if captions is not None:
-            previous = captions
-        else:
-            previous = self._scene_captions_text(scene.id) if step.include_previous_captions else ""
-        return {
-            "media_path": item.path,
-            "media_name": Path(item.path).name,
-            "media_kind": item.kind.value,
-            "scene_index": scene.idx,
-            "scene_start": round(scene.start, 3),
-            "scene_end": round(scene.end, 3),
-            "scene_duration": round(scene.end - scene.start, 3),
-            "captions": previous,
-            "caption": previous,
-            "tag_list": "\n".join(f"- {name}" for name in tags),
-            "max_tags": getattr(step, "max_tags", 20),
-        }
-
-    def _resolve_model(self, pipeline: Pipeline, step: CaptionStep) -> str:
-        if step.type == "video":
-            model = (
+    # -- models / request shape -------------------------------------------
+    def resolve_model(self, pipeline: Pipeline, node: GraphNode) -> str:
+        if getattr(node, "model", None):
+            return str(node.model)
+        if node.type == "video":
+            return (
                 pipeline.default_video_model
                 or pipeline.default_image_model
                 or self.settings.video_model
             )
-        elif step.type == "tags":
-            model = (
+        if node.type in ("tags", "prompt"):
+            return (
                 pipeline.default_text_model
                 or pipeline.default_image_model
                 or self.settings.text_model
             )
-        else:
-            model = pipeline.default_image_model or self.settings.image_model
-        return model
+        return pipeline.default_image_model or self.settings.image_model
 
-    # -- captioning --------------------------------------------------------
-    async def caption_scene(
-        self,
-        item: MediaItem,
-        scene: Scene,
-        pipeline: Pipeline,
-        *,
-        options: RunOptions | None = None,
-    ) -> list[str]:
-        """Run all enabled steps on one scene, returning caption step ids."""
+    def reply_prefix(self, pipeline: Pipeline, node: GraphNode) -> str | None:
+        """The assistant prefill for a node.
 
-        options = options or RunOptions()
-        done: list[str] = []
-        steps = [
-            step
-            for step in pipeline.enabled_steps
-            if (options.step_ids is None or step.id in options.step_ids)
-            and not self._is_media_step(step)
-        ]
-        total = len(steps)
-        errors: list[str] = []
-        for index, step in enumerate(steps, start=1):
-            if self.cancelled:
-                break
-            model = self._resolve_model(pipeline, step)
-            # ``effective`` carries the pipeline-wide system prompt and the
-            # resolved resize budget, so the cache key changes with either.
-            effective = self.effective_step(pipeline, step)
-            prefix = self.reply_prefix(pipeline, step)
-            key = step_cache_key(effective, model, prefix=prefix)
-            if not options.force and self.db.get_caption(scene.id, step.id, key):
-                done.append(step.id)
-                self._emit_step("caption_step_done", scene, step, index, total, cached=True)
-                continue
-            self._emit_step("caption_step_start", scene, step, index, total)
-            try:
-                await self._run_step(item, scene, effective, prefix, model, key)
-            except Exception as exc:
-                # One broken step (bad frame, model error, ...) must not throw
-                # away the captions the other steps already produced.
-                message = f"{step.id}: {exc}"
-                errors.append(message)
-                self.db.update_scene(scene.id, status=SceneStatus.ERROR, error=message)
-                self._emit_step("caption_step_failed", scene, step, index, total, error=str(exc))
-                continue
-            done.append(step.id)
-            self._emit_step("caption_step_done", scene, step, index, total)
-        if errors:
-            self.db.update_scene(scene.id, status=SceneStatus.ERROR, error="; ".join(errors))
-            raise PipelineError("; ".join(errors))
-        if not self.cancelled and len(done) == len(steps):
-            self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
-        return done
+        Nodes that run under a JSON-schema grammar never get one: llama.cpp
+        rejects a prefill together with a grammar with HTTP 400.
+        """
 
-    @staticmethod
-    def _is_media_step(step: CaptionStep) -> bool:
-        """Steps that run once per media item instead of once per scene."""
+        if node.type not in ("image", "video", "prompt"):
+            return None
+        if getattr(node, "json_schema", None) is not None:
+            return None
+        return pipeline.reply_prefix or None
 
-        return step.type == "tags" and getattr(step, "scope", "scene") == "media"
-
-    def media_steps(self, pipeline: Pipeline, options: RunOptions | None = None) -> list[TagStep]:
-        options = options or RunOptions()
-        return [
-            step
-            for step in pipeline.enabled_steps
-            if isinstance(step, TagStep)
-            and self._is_media_step(step)
-            and (options.step_ids is None or step.id in options.step_ids)
-        ]
-
-    def _emit_step(
-        self,
-        kind: str,
-        scene: Scene,
-        step: CaptionStep,
-        index: int,
-        total: int,
-        *,
-        cached: bool = False,
-        error: str | None = None,
-    ) -> None:
-        """Report per-step progress for a single scene (used by caption jobs)."""
-
-        self._emit(
-            {
-                "type": kind,
-                "scene_id": scene.id,
-                "media_id": scene.media_id,
-                "step_id": step.id,
-                "step_name": step.name,
-                "index": index,
-                "total": total,
-                "error": error,
-                "cached": cached,
-            }
-        )
-
-    async def _run_step(
-        self,
-        item: MediaItem,
-        scene: Scene,
-        step: CaptionStep,
-        prefix: str | None,
-        model: str,
-        key: str,
-    ) -> None:
-        if step.type == "tags":
-            await self._run_tag_step(item, scene, step, model, key)
-            return
-        await self._run_caption_step(item, scene, step, prefix, model, key)
-
-    def _extra_body(self, step: CaptionStep) -> dict[str, Any] | None:
+    def _extra_body(self, pipeline: Pipeline, node: GraphNode) -> dict[str, Any] | None:
         """Build the extra request fields for llama.cpp.
 
         Thinking-capable models (Gemma 4, Qwen3, ...) otherwise spend the whole
-        ``max_tokens`` budget on their chain of thought and the caption is cut
+        ``max_tokens`` budget on their chain of thought and the output is cut
         off. llama.cpp ignores ``enable_thinking`` for templates that do not
         support it, so it is safe to send by default.
         """
@@ -721,99 +586,442 @@ class PipelineRunner:
         extra: dict[str, Any] = {}
         if self.settings.disable_thinking:
             extra["chat_template_kwargs"] = {"enable_thinking": False}
-        if step.json_schema is not None:
-            # A JSON-schema grammar constrains every generated token, so a
-            # model cannot think first and answer after: thinking models burn
-            # the budget on prose that the grammar then rejects as invalid JSON.
+        if getattr(node, "json_schema", None) is not None:
+            # A JSON-schema grammar constrains every generated token, so a model
+            # cannot think first and answer after.
             extra["chat_template_kwargs"] = {"enable_thinking": False}
-        if step.extra_body:
-            for key, value in step.extra_body.items():
+        node_extra = getattr(node, "extra_body", None)
+        if node_extra:
+            for key, value in node_extra.items():
                 if isinstance(value, dict) and isinstance(extra.get(key), dict):
                     extra[key] = {**extra[key], **value}
                 else:
                     extra[key] = value
         return extra or None
 
-    async def _run_caption_step(
+    def system_prompt(self, pipeline: Pipeline, node: GraphNode) -> str | None:
+        return getattr(node, "system_prompt", None) or pipeline.system_prompt
+
+    def _tag_vocabulary(self) -> list[str]:
+        return [tag.name for tag in self.db.list_tags(enabled_only=True, limit=5000)]
+
+    # -- prompt values -----------------------------------------------------
+    def prompt_values(
+        self,
+        item: MediaItem,
+        scene: Scene | None,
+        *,
+        scene_count: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Subject metadata available as ``{placeholders}`` in any template."""
+
+        values: dict[str, Any] = {
+            "media_path": item.path,
+            "media_name": Path(item.path).name,
+            "media_kind": item.kind.value,
+            "media_title": item.title or "",
+            "duration": round(item.duration or 0.0, 3),
+            "width": item.width or 0,
+            "height": item.height or 0,
+            "count": scene_count if scene_count is not None else item.scene_count,
+        }
+        if scene is not None:
+            values.update(
+                {
+                    "scene_index": scene.idx,
+                    "scene_start": round(scene.start, 3),
+                    "scene_end": round(scene.end, 3),
+                    "scene_duration": round(scene.end - scene.start, 3),
+                }
+            )
+        if extra:
+            values.update(extra)
+        return values
+
+    # -- graph execution ---------------------------------------------------
+    async def run_scene(
         self,
         item: MediaItem,
         scene: Scene,
-        step: ImageCaptionStep | VideoCaptionStep,
-        prefix: str | None,
-        model: str,
-        key: str,
+        pipeline: Pipeline | None = None,
+        *,
+        options: RunOptions | None = None,
+    ) -> RunStats:
+        """Re-run the scene-level part of the graph for one scene."""
+
+        pipeline = pipeline or self.db.get_pipeline()
+        run = _MediaRun(self, pipeline, item, options or RunOptions(), scenes=[scene])
+        return await run.execute(scene_filter=[scene])
+
+    async def run_media(
+        self,
+        media_id: int,
+        *,
+        options: RunOptions | None = None,
+        pipeline: Pipeline | None = None,
+        prepare: bool = True,
+    ) -> RunStats:
+        options = options or RunOptions()
+        pipeline = pipeline or self.db.get_pipeline()
+        item = self.db.get_media(media_id)
+        if item is None:
+            raise PipelineError(f"media {media_id} not found")
+        needs_prepare = (
+            options.force
+            or item.scene_count == 0
+            or item.status is MediaStatus.PENDING
+        )
+        if prepare and needs_prepare:
+            item = await asyncio.to_thread(self.prepare_media, media_id, force=options.force)
+        scenes = self.db.list_scenes(media_id)
+        self.db.set_media_status(media_id, MediaStatus.RUNNING)
+        run = _MediaRun(self, pipeline, item, options, scenes=scenes)
+        stats = await run.execute()
+        if self.cancelled:
+            final = MediaStatus.READY
+        elif stats.failed:
+            final = MediaStatus.ERROR
+        else:
+            final = MediaStatus.DONE
+        self.db.set_media_status(media_id, final, run.first_error)
+        return stats
+
+    async def run(
+        self,
+        media_ids: Sequence[int] | None = None,
+        *,
+        options: RunOptions | None = None,
+    ) -> RunStats:
+        """Run the graph over many media items, one item at a time."""
+
+        options = options or RunOptions()
+        pipeline = self.db.get_pipeline()
+        if media_ids:
+            ids: Iterable[int] = list(media_ids)
+        else:
+            ids = self.db.iter_media_ids()
+        if options.limit:
+            ids = islice(ids, options.limit)
+        total = RunStats()
+        for index, media_id in enumerate(ids):
+            if self.cancelled:
+                break
+            try:
+                stats = await self.run_media(media_id, options=options, pipeline=pipeline)
+                total.media += 1
+                total.scenes += stats.scenes
+                total.nodes += stats.nodes
+                total.cached += stats.cached
+                total.failed += stats.failed
+                total.errors.extend(stats.errors)
+            except Exception as exc:
+                total.failed += 1
+                total.errors.append(f"media {media_id}: {exc}")
+            self._emit({"type": "media_done", "index": index + 1, "media_id": media_id})
+        return total
+
+
+class _MediaRun:
+    """One media item's evaluation of the graph (memoised per subject)."""
+
+    def __init__(
+        self,
+        runner: GraphRunner,
+        pipeline: Pipeline,
+        item: MediaItem,
+        options: RunOptions,
+        *,
+        scenes: Sequence[Scene],
     ) -> None:
-        effective = step
-        attempt = 0
-        while True:
-            if effective.type == "image":
-                frame = await asyncio.to_thread(
-                    self.frame_for_position,
-                    item,
-                    scene,
-                    effective.frame_position,
-                    effective.max_side,
-                    effective.max_pixels,
-                )
-                images = [frame]
+        self.runner = runner
+        self.db = runner.db
+        self.pipeline = pipeline
+        self.item = item
+        self.options = options
+        self.scenes = list(scenes)
+        self.levels = pipeline.levels()
+        self.memo: dict[tuple[str, int], Value] = {}
+        self.failures: dict[tuple[str, int], str] = {}
+        self._locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self.stats = RunStats(media=1, scenes=len(self.scenes))
+        self.first_error: str | None = None
+        #: per-scene failure reasons, applied when the run finishes
+        self.scene_errors: dict[int, list[str]] = {}
+        self._semaphore = asyncio.Semaphore(options.concurrency or runner.settings.concurrency)
+        self._wanted = set(options.node_ids) if options.node_ids else None
+
+    # -- helpers -----------------------------------------------------------
+    def _subject_key(self, node_id: str, scene: Scene | None) -> tuple[str, int]:
+        return (node_id, scene.id if scene is not None else 0)
+
+    def _level(self, node: GraphNode) -> NodeLevel:
+        return self.levels[node.id]
+
+    def _wanted_node(self, node: GraphNode) -> bool:
+        return self._wanted is None or node.id in self._wanted
+
+    def _record_error(self, node: GraphNode, scene: Scene | None, message: str) -> None:
+        text = f"{node.id}: {message}"
+        self.stats.failed += 1
+        if len(self.stats.errors) < 40:
+            self.stats.errors.append(text)
+        if self.first_error is None:
+            self.first_error = text
+        if scene is not None:
+            self.scene_errors.setdefault(scene.id, []).append(message)
+        self.runner._emit(
+            {
+                "type": "node_failed",
+                "node_id": node.id,
+                "level": self._level(node).value,
+                "media_id": self.item.id,
+                "scene_id": scene.id if scene else None,
+                "error": message,
+            }
+        )
+
+    def _record_done(self, node: GraphNode, scene: Scene | None, *, cached: bool) -> None:
+        self.stats.nodes += 1
+        if cached:
+            self.stats.cached += 1
+        self.runner._emit(
+            {
+                "type": "node_done",
+                "node_id": node.id,
+                "level": self._level(node).value,
+                "media_id": self.item.id,
+                "scene_id": scene.id if scene else None,
+                "cached": cached,
+            }
+        )
+
+    def units(self) -> int:
+        """How many node evaluations this run will attempt (for progress bars)."""
+
+        total = 0
+        for node in self.pipeline.enabled_nodes:
+            if not self._wanted_node(node):
+                continue
+            level = self._level(node)
+            if level is NodeLevel.scene:
+                total += len(self.scenes)
             else:
-                images = await asyncio.to_thread(self.frames_for_video, item, scene, effective)
-            prompt = render_prompt(
-                effective.prompt,
-                self._prompt_values(item, scene, effective, []),
+                total += 1
+        return total
+
+    def _cache_key(self, node: GraphNode, inputs: list[str], rendered: str | None) -> str:
+        defaults: dict[str, Any] = {"system_prompt": self.runner.system_prompt(self.pipeline, node)}
+        if isinstance(node, (ImageNode, VideoNode)):
+            max_side, max_pixels = self.runner._image_limits(node)
+            defaults["image"] = [max_side, max_pixels]
+        return node_cache_key(
+            node,
+            self.runner.resolve_model(self.pipeline, node),
+            prefix=self.runner.reply_prefix(self.pipeline, node),
+            inputs=inputs,
+            defaults=defaults,
+            rendered=rendered,
+        )
+
+    # -- evaluation --------------------------------------------------------
+    async def value(self, node_id: str, scene: Scene | None) -> Value:
+        """Resolve a node's value for one subject (memoised, in-flight-safe).
+
+        A per-key lock means concurrent consumers of the same value (one
+        caption feeding both the tag call and the media block) wait for a single
+        model call instead of firing two.
+        """
+
+        key = self._subject_key(node_id, scene)
+        cached = self.memo.get(key)
+        if cached is not None:
+            return cached
+        if key in self.failures:
+            raise PipelineError(self.failures[key])
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self.memo.get(key)
+            if cached is not None:
+                return cached
+            if key in self.failures:
+                raise PipelineError(self.failures[key])
+            node = self.pipeline.node(node_id)
+            try:
+                value = await self._compute(node, scene)
+            except Exception as exc:
+                # Remember the failure so a fan-out of dependants does not
+                # retry the same broken call; the reason is reported per node.
+                self.failures[key] = str(exc)
+                raise
+            self.memo[key] = value
+            return value
+
+    async def _input_value(
+        self, node: GraphNode, port_name: str, scene: Scene | None
+    ) -> Value | None:
+        """Fetch one input, honouring the port's level.
+
+        A port at a lower level than the node is broadcast: the same value is
+        used for every subject. Aggregator ports (``combine.items``) are handled
+        by the node itself because it needs them per scene, in order.
+        """
+
+        edge = self.pipeline.input_for(node.id, port_name)
+        if edge is None:
+            return None
+        port = next(p for p in node.spec.inputs if p.name == port_name)
+        if port.level is NodeLevel.scene:
+            raise PipelineError(f"{node.id}.{port_name} is a collected port")
+        source_level = self._level(self.pipeline.node(edge.source))
+        if source_level is NodeLevel.scene:
+            if scene is None:
+                raise PipelineError(f"{node.id}.{port_name} needs a scene")
+            return await self.value(edge.source, scene)
+        return await self.value(edge.source, None)
+
+    async def _compute(self, node: GraphNode, scene: Scene | None) -> Value:
+        if isinstance(node, LiteralNode):
+            self._record_done(node, None, cached=False)
+            return Value(node.id, NodeLevel.run, node_cache_key(node, None), node.text)
+
+        if isinstance(node, TemplateNode):
+            return await self._compute_template(node, scene)
+
+        if isinstance(node, CombineNode):
+            return await self._compute_combine(node)
+
+        if isinstance(node, (PromptNode, ImageNode, VideoNode)):
+            return await self._compute_caption(node, scene)
+
+        if isinstance(node, TagsNode):
+            return await self._compute_tags(node, scene)
+
+        raise PipelineError(f"node {node.id} cannot be evaluated ({node.type})")
+
+    async def _compute_template(self, node: TemplateNode, scene: Scene | None) -> Value:
+        parts: dict[str, str] = {}
+        hashes: list[str] = []
+        for port in node.spec.inputs:
+            value = await self._input_value(node, port.name, scene)
+            parts[port.name] = value.text if value else ""
+            if value is not None:
+                hashes.append(f"{port.name}:{value.hash}")
+        text = render_prompt(node.template, parts)
+        text = render_prompt(
+            text,
+            self.runner.prompt_values(self.item, scene, scene_count=len(self.scenes)),
+        )
+        key = node_cache_key(node, None, inputs=hashes, rendered=text)
+        self._record_done(node, scene, cached=False)
+        return Value(node.id, self._level(node), key, text)
+
+    async def _compute_combine(self, node: CombineNode) -> Value:
+        edge = self.pipeline.input_for(node.id, "items")
+        if edge is None:
+            raise PipelineError(f"{node.id}: the items input is not connected")
+        blocks: list[str] = []
+        hashes: list[str] = []
+        for scene in self.scenes:
+            value = await self.value(edge.source, scene)
+            if not value.text:
+                continue
+            hashes.append(f"item:{value.hash}")
+            label = format_label(
+                node.label,
+                index=scene.idx + 1,
+                start=scene.start,
+                end=scene.end,
+                duration=scene.end - scene.start,
+                count=len(self.scenes),
             )
-            data_urls = [image_to_data_url(path) for path in images]
-            messages = build_messages(
-                prompt=prompt,
-                images=data_urls,
-                system_prompt=effective.system_prompt,
+            blocks.append(f"{label}\n{value.text}" if label else value.text)
+        text = node.separator.join(blocks)
+        if node.max_chars and len(text) > node.max_chars:
+            share = max(1, node.max_chars // max(1, len(blocks)))
+            log.warning(
+                "combined block is %d chars; trimming each scene to %d", len(text), share
             )
-            _apply_prefix(messages, prefix)
-            result = await self.client.chat(
-                messages,
-                model=model,
-                temperature=effective.temperature,
-                top_p=effective.top_p,
-                max_tokens=effective.max_tokens,
-                json_schema=effective.json_schema,
-                extra_body=self._extra_body(effective),
+            text = node.separator.join(
+                block if len(block) <= share else block[: share - 1].rstrip() + "…"
+                for block in blocks
             )
-            if not result.text:
-                raise PipelineError(f"empty response for step {step.id}")
-            if result.finish_reason == "length" and attempt < 3:
-                attempt += 1
-                prompt_tokens = int((result.usage or {}).get("prompt_tokens", 0) or 0)
-                if (
-                    effective.type == "video"
-                    and effective.max_frames > 1
-                    and (prompt_tokens == 0 or prompt_tokens > 2500)
-                ):
-                    reduced = max(1, effective.max_frames // 2)
-                    log.warning(
-                        "step %s filled the context window; retrying with %d frames",
-                        step.id,
-                        reduced,
-                    )
-                    effective = effective.model_copy(update={"max_frames": reduced})
-                    continue
-                if effective.max_tokens < 2048:
-                    bumped = min(2048, effective.max_tokens * 2)
-                    log.warning(
-                        "step %s was truncated; retrying with max_tokens=%d",
-                        step.id,
-                        bumped,
-                    )
-                    effective = effective.model_copy(update={"max_tokens": bumped})
-                    continue
-            if result.finish_reason == "length":
-                log.warning("step %s is still truncated after retries", step.id)
-            break
-        self.db.upsert_caption(
-            scene.id,
-            step_id=step.id,
-            step_name=step.name or step.id,
-            step_hash=key,
-            method=step.type,
+            text = text[: node.max_chars]
+        key = node_cache_key(node, None, inputs=hashes, rendered=text)
+        self._record_done(node, None, cached=False)
+        return Value(node.id, NodeLevel.media, key, text)
+
+    # -- model calls -------------------------------------------------------
+    def _tag_schema(self, node: TagsNode) -> dict[str, Any]:
+        if node.json_schema is not None:
+            return node.json_schema
+        return {
+            "type": "object",
+            "properties": {
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": node.max_tags,
+                }
+            },
+            "required": ["tags"],
+            "additionalProperties": False,
+        }
+
+    def _cached(self, node: GraphNode, scene: Scene | None, key: str) -> Value | None:
+        row = self.db.get_output(
+            scope=self._level(node),
+            media_id=self.item.id,
+            scene_id=scene.id if scene else None,
+            node_id=node.id,
+            node_hash=key,
+        )
+        if row is None:
+            return None
+        tags = None
+        if row.kind is OutputKind.TAGS and isinstance(row.data, dict):
+            confidence = row.data.get("confidence") or {}
+            tags = [
+                (str(name), confidence.get(str(name)) if isinstance(confidence, dict) else None)
+                for name in row.data.get("tags", [])
+            ]
+        return Value(node.id, row.scope, row.node_hash, row.text, row.kind, tags=tags, output=row)
+
+    async def _compute_caption(
+        self, node: PromptNode | ImageNode | VideoNode, scene: Scene | None
+    ) -> Value:
+        level = self._level(node)
+        prompt_value = await self._input_value(node, "prompt", scene)
+        if prompt_value is None:
+            raise PipelineError(f"{node.id}: the prompt input is not connected")
+        prompt = prompt_value.text
+        if not prompt.strip():
+            raise PipelineError(f"{node.id}: the rendered prompt is empty")
+
+        model = self.runner.resolve_model(self.pipeline, node)
+        key = self._cache_key(node, [f"prompt:{prompt_value.hash}"], prompt)
+        cached = None if self.options.force else self._cached(node, scene, key)
+        if cached is not None:
+            self._record_done(node, scene, cached=True)
+            return cached
+
+        images = await self._frames(node, scene)
+        result = await self._chat(
+            node,
+            scene,
+            prompt,
+            model,
+            [image_to_data_url(path) for path in images],
+        )
+        output = self.db.upsert_output(
+            scope=level,
+            media_id=self.item.id,
+            scene_id=scene.id if scene else None,
+            node_id=node.id,
+            node_name=node.name or node.id,
+            node_type=node.type,
+            kind=OutputKind.CAPTION,
+            node_hash=key,
             prompt=prompt,
             model=result.model or model,
             text=result.text,
@@ -821,53 +1029,131 @@ class PipelineRunner:
             finish_reason=result.finish_reason,
             latency_ms=result.latency_ms,
         )
-        self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
+        self._record_done(node, scene, cached=False)
+        return Value(node.id, level, key, result.text, OutputKind.CAPTION, output=output)
 
-    async def _tag_request(
+    async def _frames(
+        self, node: PromptNode | ImageNode | VideoNode, scene: Scene | None
+    ) -> list[Path]:
+        if isinstance(node, PromptNode):
+            return []
+        if scene is None:
+            raise PipelineError(f"{node.id} needs a scene to take frames from")
+        max_side, max_pixels = self.runner._image_limits(node)
+        if isinstance(node, ImageNode):
+            return [
+                await asyncio.to_thread(
+                    self.runner.frame_for_position,
+                    self.item,
+                    scene,
+                    node.frame_position,
+                    max_side,
+                    max_pixels,
+                )
+            ]
+        effective = node.model_copy(update={"max_side": max_side, "max_pixels": max_pixels})
+        return await asyncio.to_thread(self.runner.frames_for_video, self.item, scene, effective)
+
+    async def _chat(
         self,
-        item: MediaItem,
-        scene: Scene,
-        step: TagStep,
+        node: PromptNode | ImageNode | VideoNode,
+        scene: Scene | None,
+        prompt: str,
         model: str,
-        *,
-        captions: str | None = None,
-    ) -> tuple[list[tuple[str, float | None]], ChatResult, str]:
-        """Ask the model for tags and parse them.
+        data_urls: list[str],
+    ) -> ChatResult:
+        """One model call, retrying truncation with a bigger budget."""
 
-        Returns ``(pairs, result, prompt)``; applying them is the caller's job,
-        because a scene-scoped step touches one scene and a media-scoped one
-        touches all of them.
-        """
-
-        vocabulary = self._tag_vocabulary()
-        effective = step
+        effective = node
         attempt = 0
         while True:
-            prompt = render_prompt(
-                effective.prompt,
-                self._prompt_values(item, scene, effective, vocabulary, captions=captions),
+            messages = build_messages(
+                prompt=prompt,
+                images=data_urls,
+                system_prompt=self.runner.system_prompt(self.pipeline, effective),
             )
-            schema = effective.json_schema or {
-                "type": "object",
-                "properties": {
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": effective.max_tags,
-                    }
-                },
-                "required": ["tags"],
-                "additionalProperties": False,
-            }
-            messages = build_messages(prompt=prompt, system_prompt=effective.system_prompt)
-            result = await self.client.chat(
+            _apply_prefix(messages, self.runner.reply_prefix(self.pipeline, effective))
+            result = await self.runner.client.chat(
+                messages,
+                model=model,
+                temperature=effective.temperature,
+                top_p=effective.top_p,
+                max_tokens=effective.max_tokens,
+                json_schema=effective.json_schema,
+                extra_body=self.runner._extra_body(self.pipeline, effective),
+            )
+            if not result.text:
+                raise PipelineError(f"empty response for node {node.id}")
+            if result.finish_reason == "length" and attempt < 3:
+                attempt += 1
+                prompt_tokens = int((result.usage or {}).get("prompt_tokens", 0) or 0)
+                if (
+                    isinstance(effective, VideoNode)
+                    and effective.max_frames > 1
+                    and (prompt_tokens == 0 or prompt_tokens > 2500)
+                ):
+                    reduced = max(1, effective.max_frames // 2)
+                    log.warning(
+                        "node %s filled the context window; retrying with %d frames",
+                        node.id,
+                        reduced,
+                    )
+                    effective = effective.model_copy(update={"max_frames": reduced})
+                    data_urls = [
+                        image_to_data_url(path)
+                        for path in await self._frames(effective, scene)  # type: ignore[arg-type]
+                    ]
+                    continue
+                if effective.max_tokens < 2048:
+                    bumped = min(2048, effective.max_tokens * 2)
+                    log.warning(
+                        "node %s was truncated; retrying with max_tokens=%d", node.id, bumped
+                    )
+                    effective = effective.model_copy(update={"max_tokens": bumped})
+                    continue
+            if result.finish_reason == "length":
+                log.warning("node %s is still truncated after retries", node.id)
+            return result
+
+    async def _compute_tags(self, node: TagsNode, scene: Scene | None) -> Value:
+        level = self._level(node)
+        prompt_value = await self._input_value(node, "prompt", scene)
+        if prompt_value is None:
+            raise PipelineError(f"{node.id}: the prompt input is not connected")
+        vocabulary = self.runner._tag_vocabulary()
+        prompt = render_prompt(
+            prompt_value.text,
+            {
+                "tag_list": "\n".join(f"- {name}" for name in vocabulary),
+                "max_tags": node.max_tags,
+            },
+        )
+        if not prompt.strip():
+            raise PipelineError(f"{node.id}: the rendered prompt is empty")
+
+        model = self.runner.resolve_model(self.pipeline, node)
+        key = self._cache_key(node, [f"prompt:{prompt_value.hash}"], prompt)
+        cached = None if self.options.force else self._cached(node, scene, key)
+        if cached is not None:
+            self._record_done(node, scene, cached=True)
+            return cached
+
+        schema = self._tag_schema(node)
+        effective = node
+        attempt = 0
+        while True:
+            messages = build_messages(
+                prompt=prompt,
+                system_prompt=self.runner.system_prompt(self.pipeline, effective),
+            )
+            result = await self.runner.client.chat(
                 messages,
                 model=model,
                 temperature=effective.temperature,
                 top_p=effective.top_p,
                 max_tokens=effective.max_tokens,
                 json_schema=schema,
-                extra_body=self._extra_body(effective),
+                extra_body=self.runner._extra_body(self.pipeline, effective),
             )
             try:
                 pairs = parse_tags(
@@ -883,206 +1169,130 @@ class PipelineRunner:
                     attempt += 1
                     bumped = min(2048, effective.max_tokens * 2)
                     log.warning(
-                        "tag step %s returned unusable JSON; retrying with max_tokens=%d",
-                        step.id,
+                        "tag node %s returned unusable JSON; retrying with max_tokens=%d",
+                        node.id,
                         bumped,
                     )
                     effective = effective.model_copy(update={"max_tokens": bumped})
                     continue
                 raise
-        return pairs, result, prompt
 
-    async def _run_tag_step(
-        self,
-        item: MediaItem,
-        scene: Scene,
-        step: TagStep,
-        model: str,
-        key: str,
-    ) -> None:
-        pairs, result, prompt = await self._tag_request(item, scene, step, model)
-        self.db.set_scene_tags(
-            scene.id,
-            pairs,
-            source=step.id,
-            replace_source=True,
-            allow_new=step.allow_new_tags,
-        )
-        self.db.upsert_caption(
-            scene.id,
-            step_id=step.id,
-            step_name=step.name or step.id,
-            step_hash=key,
-            method="tags",
+        output = self.db.upsert_output(
+            scope=level,
+            media_id=self.item.id,
+            scene_id=scene.id if scene else None,
+            node_id=node.id,
+            node_name=node.name or node.id,
+            node_type=node.type,
+            kind=OutputKind.TAGS,
+            node_hash=key,
             prompt=prompt,
             model=result.model or model,
             text=json.dumps([name for name, _ in pairs]),
+            data={
+                "tags": [name for name, _ in pairs],
+                "confidence": {name: conf for name, conf in pairs if conf is not None},
+            },
             usage=result.usage,
             finish_reason=result.finish_reason,
             latency_ms=result.latency_ms,
         )
-        self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
+        self._record_done(node, scene, cached=False)
+        return Value(node.id, level, key, output.text, OutputKind.TAGS, tags=pairs, output=output)
 
-    # -- whole media -------------------------------------------------------
-    async def run_media_tags(
-        self,
-        item: MediaItem,
-        pipeline: Pipeline,
-        *,
-        options: RunOptions | None = None,
-    ) -> list[str]:
-        """Run every media-scoped tag step once, over all of the media's captions.
+    # -- sinks -------------------------------------------------------------
+    async def _apply_sink(self, node: StoreTagsNode | StoreFieldNode, scene: Scene | None) -> None:
+        if isinstance(node, StoreFieldNode):
+            value = await self._input_value(node, "value", scene)
+            if value is None or not value.text.strip():
+                raise PipelineError(f"{node.id}: the value input is not connected")
+            self.db.set_media_field(self.item.id, node.field, value.text.strip())
+            self._record_done(node, scene, cached=False)
+            return
 
-        One request per step instead of one per scene. The tags are written to
-        every scene (so per-scene exports and the UI keep working) and the raw
-        response is stored as a caption on the first scene.
+        value = await self._input_value(node, "tags", scene)
+        if value is None or value.tags is None:
+            raise PipelineError(f"{node.id}: the tags input is not connected")
+        targets = [scene] if scene is not None else self.scenes
+        for target in targets:
+            self.db.set_scene_tags(
+                target.id,
+                value.tags,
+                source=node.id,
+                replace_source=True,
+                allow_new=node.allow_new,
+                category=node.category,
+            )
+        self._record_done(node, scene, cached=False)
+
+    # -- driver ------------------------------------------------------------
+    async def execute(self, scene_filter: Sequence[Scene] | None = None) -> RunStats:
+        """Evaluate the graph for this media item, dependencies first.
+
+        With ``scene_filter`` only the scene-level part runs (a single-scene
+        re-caption); anything else it needs is resolved on demand.
         """
 
-        options = options or RunOptions()
-        steps = self.media_steps(pipeline, options)
-        if not steps:
-            return []
-        scenes = self.db.list_scenes(item.id)
-        if not scenes:
-            raise PipelineError(f"media {item.id} has no scenes to tag")
-        anchor = scenes[0]
-        captions = self._media_captions_text(
-            scenes, skip={media_step.id for media_step in self.media_steps(pipeline)}
-        )
-        done: list[str] = []
-        for index, step in enumerate(steps, start=1):
-            if self.cancelled:
+        for node in self.pipeline.topological_order():
+            if self.runner.cancelled:
                 break
-            model = self._resolve_model(pipeline, step)
-            effective = self.effective_step(pipeline, step)
-            key = step_cache_key(effective, model, inputs=captions)
-            if not options.force and self.db.get_caption(anchor.id, step.id, key):
-                done.append(step.id)
-                self._emit_step("caption_step_done", anchor, step, index, len(steps), cached=True)
+            if not node.enabled or not self._wanted_node(node):
                 continue
-            self._emit_step("caption_step_start", anchor, step, index, len(steps))
-            try:
-                pairs, result, prompt = await self._tag_request(
-                    item, anchor, effective, model, captions=captions
+            level = self._level(node)
+            if scene_filter is not None and level is not NodeLevel.scene:
+                continue
+            if level is NodeLevel.scene:
+                scenes = list(scene_filter) if scene_filter is not None else self.scenes
+                await self._run_per_scene(node, scenes)
+            else:
+                await self._run_once(node)
+        self._flush_scene_status()
+        return self.stats
+
+    def _flush_scene_status(self) -> None:
+        """Write the final per-scene status once every node had its turn.
+
+        Doing it at the end means a failure is never masked by a later success
+        in the same scene.
+        """
+
+        for scene in self.scenes:
+            errors = self.scene_errors.get(scene.id)
+            if errors:
+                self.db.update_scene(
+                    scene.id, status=SceneStatus.ERROR, error="; ".join(errors)[:500]
                 )
-            except Exception as exc:
-                self._emit_step(
-                    "caption_step_failed", anchor, step, index, len(steps), error=str(exc)
-                )
-                raise
-            for scene in scenes:
-                self.db.set_scene_tags(
-                    scene.id,
-                    pairs,
-                    source=step.id,
-                    replace_source=True,
-                    allow_new=step.allow_new_tags,
-                )
-            self.db.upsert_caption(
-                anchor.id,
-                step_id=step.id,
-                step_name=step.name or step.id,
-                step_hash=key,
-                method="tags",
-                prompt=prompt,
-                model=result.model or model,
-                text=json.dumps([name for name, _ in pairs]),
-                usage=result.usage,
-                finish_reason=result.finish_reason,
-                latency_ms=result.latency_ms,
-            )
-            done.append(step.id)
-            self._emit_step("caption_step_done", anchor, step, index, len(steps))
-        return done
+            elif self.stats.failed == 0:
+                self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
 
-    async def run_media(
-        self,
-        media_id: int,
-        *,
-        options: RunOptions | None = None,
-        pipeline: Pipeline | None = None,
-    ) -> RunStats:
-        options = options or RunOptions()
-        pipeline = pipeline or self.db.get_pipeline()
-        stats = RunStats(media=1)
-        item = self.db.get_media(media_id)
-        if item is None:
-            raise PipelineError(f"media {media_id} not found")
+    async def _run_once(self, node: GraphNode) -> None:
+        try:
+            if node.spec.sink:
+                await self._apply_sink(node, None)  # type: ignore[arg-type]
+            else:
+                await self.value(node.id, None)
+        except Exception as exc:
+            self._record_error(node, None, _message(node, exc))
 
-        if options.force or item.scene_count == 0 or item.status is MediaStatus.PENDING:
-            item = await asyncio.to_thread(self.prepare_media, media_id, force=options.force)
-        scenes = self.db.list_scenes(media_id)
-        stats.scenes = len(scenes)
-
-        self.db.set_media_status(media_id, MediaStatus.RUNNING)
-        semaphore = asyncio.Semaphore(options.concurrency or self.settings.concurrency)
-
+    async def _run_per_scene(self, node: GraphNode, scenes: Sequence[Scene]) -> None:
         async def handle(scene: Scene) -> None:
-            async with semaphore:
-                if self.cancelled:
+            async with self._semaphore:
+                if self.runner.cancelled:
                     return
                 try:
-                    await self.caption_scene(item, scene, pipeline, options=options)
-                    stats.captions += 1
+                    if node.spec.sink:
+                        await self._apply_sink(node, scene)  # type: ignore[arg-type]
+                    else:
+                        await self.value(node.id, scene)
                 except Exception as exc:
-                    stats.failed += 1
-                    stats.errors.append(f"scene {scene.id}: {exc}")
-                    self._emit({"type": "scene_error", "scene_id": scene.id, "error": str(exc)})
+                    self._record_error(node, scene, _message(node, exc))
 
         await asyncio.gather(*(handle(scene) for scene in scenes))
-        if not self.cancelled and self.media_steps(pipeline, options):
-            try:
-                await self.run_media_tags(item, pipeline, options=options)
-            except Exception as exc:
-                stats.failed += 1
-                stats.errors.append(f"tags: {exc}")
-                self._emit({"type": "media_tags_error", "media_id": media_id, "error": str(exc)})
-        if self.cancelled:
-            final = MediaStatus.READY
-        elif stats.failed:
-            final = MediaStatus.ERROR
-        else:
-            final = MediaStatus.DONE
-        self.db.set_media_status(media_id, final)
-        return stats
 
-    async def run(
-        self,
-        media_ids: Sequence[int] | None = None,
-        *,
-        options: RunOptions | None = None,
-    ) -> RunStats:
-        """Run the pipeline over many media items."""
 
-        options = options or RunOptions()
-        pipeline = self.db.get_pipeline()
-        if media_ids:
-            ids: Iterable[int] = list(media_ids)
-        else:
-            ids = self.db.iter_media_ids()
-        if options.limit:
-            ids = islice(ids, options.limit)
-        total = RunStats()
-        seen = 0
-        for index, media_id in enumerate(ids):
-            if self.cancelled:
-                break
-            seen = index + 1
-            try:
-                stats = await self.run_media(media_id, options=options, pipeline=pipeline)
-                total.media += stats.media
-                total.scenes += stats.scenes
-                total.captions += stats.captions
-                total.failed += stats.failed
-                total.errors.extend(stats.errors)
-            except Exception as exc:
-                total.failed += 1
-                total.errors.append(f"media {media_id}: {exc}")
-            self._emit(
-                {
-                    "type": "media_done",
-                    "index": seen,
-                    "media_id": media_id,
-                }
-            )
-        return total
+def _message(node: GraphNode, exc: Exception) -> str:
+    """Strip the node-id prefix a nested failure already carries."""
+
+    text = str(exc)
+    prefix = f"{node.id}: "
+    return text[len(prefix) :] if text.startswith(prefix) else text

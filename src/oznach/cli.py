@@ -14,7 +14,7 @@ from typing import Any
 from .config import Settings, write_config
 from .db import Database
 from .llamacpp import LlamaClient, LlamaError
-from .runner import PipelineRunner, RunOptions
+from .runner import GraphRunner, RunOptions
 from .schemas import (
     MediaKind,
     MediaStatus,
@@ -79,6 +79,13 @@ def _print(data: Any, as_json: bool) -> None:
     print(data)
 
 
+def _nodes(args: argparse.Namespace) -> list[str] | None:
+    raw = getattr(args, "nodes", None)
+    if not raw:
+        return None
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
 def _media_ids(args: argparse.Namespace) -> list[int] | None:
     ids = getattr(args, "media_ids", None)
     if ids:
@@ -135,7 +142,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     settings = _settings(args)
     settings.ensure_dirs()
     db = Database(settings.resolved_db_path)
-    runner = PipelineRunner(db, settings)
+    runner = GraphRunner(db, settings)
     try:
         items = runner.ingest(args.paths, recursive=args.recursive, extensions=args.ext)
     except Exception as exc:
@@ -165,7 +172,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     settings = _settings(args)
     settings.ensure_dirs()
     db = Database(settings.resolved_db_path)
-    runner = PipelineRunner(db, settings)
+    runner = GraphRunner(db, settings)
     ids = _media_ids(args)
     if not ids:
         ids = [item.id for item in db.list_media(limit=1_000_000)]
@@ -196,13 +203,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             max_retries=settings.max_retries,
             retry_backoff=settings.retry_backoff,
         )
-        runner = PipelineRunner(db, settings, client=client)
+        runner = GraphRunner(db, settings, client=client)
         try:
             stats = await runner.run(
                 _media_ids(args),
                 options=RunOptions(
                     force=args.force,
-                    step_ids=args.steps.split(",") if args.steps else None,
+                    node_ids=_nodes(args),
                     limit=args.limit,
                     concurrency=args.concurrency,
                 ),
@@ -212,7 +219,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return {
             "media": stats.media,
             "scenes": stats.scenes,
-            "captions": stats.captions,
+            "nodes": stats.nodes,
+            "cached": stats.cached,
             "failed": stats.failed,
             "errors": stats.errors,
         }
@@ -242,7 +250,7 @@ def cmd_caption_scene(args: argparse.Namespace) -> int:
             api_key=settings.llm_api_key,
             timeout=settings.request_timeout,
         )
-        runner = PipelineRunner(db, settings, client=client)
+        runner = GraphRunner(db, settings, client=client)
         try:
             scene = db.get_scene(args.scene_id)
             if scene is None:
@@ -250,22 +258,21 @@ def cmd_caption_scene(args: argparse.Namespace) -> int:
             item = db.get_media(scene.media_id)
             if item is None:
                 raise SystemExit(f"media {scene.media_id} not found")
-            await runner.caption_scene(
+            await runner.run_scene(
                 item,
                 scene,
                 db.get_pipeline(),
-                options=RunOptions(
-                    force=args.force,
-                    step_ids=args.steps.split(",") if args.steps else None,
-                ),
+                options=RunOptions(force=args.force, node_ids=_nodes(args)),
             )
         finally:
             await client.close()
-        captions = db.get_captions(args.scene_id)
+        outputs = db.list_outputs(scene_id=args.scene_id)
         tags = db.get_scene_tags(args.scene_id)
         return {
             "scene_id": args.scene_id,
-            "captions": [{"step_id": c.step_id, "text": c.text} for c in captions],
+            "outputs": [
+                {"node_id": o.node_id, "kind": o.kind.value, "text": o.text} for o in outputs
+            ],
             "tags": [t.tag.name for t in tags],
         }
 
@@ -297,7 +304,10 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
         elif args.action == "import":
             pipeline = Pipeline.model_validate_json(Path(args.file).read_text("utf-8"))
             db.set_pipeline(pipeline)
-            print(f"imported pipeline {pipeline.name!r} with {len(pipeline.steps)} steps")
+            print(
+                f"imported pipeline {pipeline.name!r} with "
+                f"{len(pipeline.nodes)} nodes and {len(pipeline.edges)} edges"
+            )
         elif args.action == "reset":
             db.reset_pipeline()
             print("pipeline reset to defaults")
@@ -306,7 +316,8 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
             _print(
                 {
                     "name": pipeline.name,
-                    "steps": [step.id for step in pipeline.steps],
+                    "nodes": [node.id for node in pipeline.nodes],
+                    "levels": {key: value.value for key, value in pipeline.levels().items()},
                     "valid": True,
                 },
                 args.json,
@@ -587,13 +598,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--media-ids", help="comma separated media ids")
     p.add_argument("--force", action="store_true", help="ignore cached captions")
     p.add_argument("--limit", type=int, help="stop after N media items")
-    p.add_argument("--steps", help="comma separated step ids to run")
+    p.add_argument("--nodes", help="comma separated node ids to run")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("caption-scene", help="re-caption a single scene")
     p.add_argument("scene_id", type=int)
     p.add_argument("--force", action="store_true")
-    p.add_argument("--steps", help="comma separated step ids")
+    p.add_argument("--nodes", help="comma separated node ids")
     p.set_defaults(func=cmd_caption_scene)
 
     p = sub.add_parser("pipeline", help="inspect or edit the pipeline")

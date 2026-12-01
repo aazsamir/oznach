@@ -65,7 +65,7 @@ def test_pipeline_commands(cli_env, capsys):
     args, tmp_path = cli_env
     assert run(args, "pipeline", "show") == 0
     out = capsys.readouterr().out
-    assert "steps" in out
+    assert "nodes" in out
 
     export_path = tmp_path / "pipeline.json"
     assert run(args, "pipeline", "export", "--out", str(export_path)) == 0
@@ -130,7 +130,7 @@ def test_ingest_prepare_run_export(cli_env, capsys, image_file: Path):
     assert run(args, "export", "--out", str(export_path)) == 0
     rows = [json.loads(line) for line in export_path.read_text().splitlines()]
     assert rows[0]["media_id"] == media_id
-    assert rows[0]["scenes"][0]["captions"]
+    assert rows[0]["scenes"][0]["outputs"]
 
     export_json = tmp_path / "export.json"
     assert run(args, "export", "--format", "json", "--out", str(export_json)) == 0

@@ -7,11 +7,18 @@ can be edited from the CLI, the API or the web UI afterwards.
 from __future__ import annotations
 
 from .schemas import (
-    ImageCaptionStep,
+    CombineNode,
+    Edge,
+    ImageNode,
+    LiteralNode,
     Pipeline,
+    PromptNode,
     SceneDetection,
-    TagStep,
-    VideoCaptionStep,
+    StoreFieldNode,
+    StoreTagsNode,
+    TagsNode,
+    TemplateNode,
+    VideoNode,
 )
 
 # Many local models (Gemma 4, Qwen3, ...) emit their chain of thought as the
@@ -135,21 +142,26 @@ DEFAULT_TAG_VOCABULARY: list[tuple[str, str, str]] = [
 
 
 def default_pipeline() -> Pipeline:
-    """The pipeline installed on a fresh database."""
+    """The graph installed on a fresh database.
+
+    Four caption nodes per scene feed a template, which feeds one tag call, which
+    a sink writes to the database. The media-level branch at the bottom shows
+    the other half of the model: ``combine`` collapses every scene's captions
+    into one block, so a single text call can title the whole video. That branch
+    is wired but disabled — it costs one extra request per media item.
+    """
 
     return Pipeline(
         name="default",
-        version=3,
+        version=4,
         system_prompt=CAPTION_SYSTEM_PROMPT,
         reply_prefix="The scene shows",
         notes=(
-            "Scene-level captioning for images and videos. Image steps run on "
-            "one keyframe per scene; video steps sample frames across the "
-            "scene (capped by max_clip_seconds). Truncated responses are "
-            "retried with a larger budget and flagged; set disable_thinking if "
-            "a model dumps its reasoning into the caption. The pipeline-wide "
-            "system_prompt and reply_prefix apply to every step unless a step "
-            "overrides the system prompt. Edit prompts freely."
+            "Scene-level captioning for images and videos: image nodes run on one "
+            "keyframe per scene, video nodes sample frames across the scene "
+            "(capped by max_clip_seconds). The template below collects the four "
+            "scene captions and feeds the tag call; the disabled media branch "
+            "shows how to run a node once per media item instead of per scene."
         ),
         scene_detection=SceneDetection(
             enabled=True,
@@ -157,86 +169,172 @@ def default_pipeline() -> Pipeline:
             min_scene_seconds=1.0,
             max_scene_seconds=None,
         ),
-        steps=[
-            ImageCaptionStep(
-                id="describe",
-                name="Scene description",
-                prompt=(
+        nodes=[
+            LiteralNode(
+                id="prompt_describe",
+                name="Describe prompt",
+                pos=(0, 0),
+                text=(
                     "Describe this scene in detail: the people, what they are "
                     "doing, their clothing and appearance, the setting, and the "
-                    "lighting. Be concrete and factual. Do not moralise."
+                    "lighting. Be concrete and factual."
                 ),
+            ),
+            ImageNode(
+                id="describe",
+                name="Scene description",
+                pos=(320, 0),
                 temperature=0.2,
-                max_tokens=768,
+                max_tokens=1024,
                 frame_position=0.5,
             ),
-            ImageCaptionStep(
+            LiteralNode(
+                id="prompt_setting",
+                name="Setting prompt",
+                pos=(0, 160),
+                text=(
+                    "Describe the place where this scene is taking place and its "
+                    "atmosphere: location, room type, furniture, time of day, "
+                    "lighting and mood. Do not describe the people."
+                ),
+            ),
+            ImageNode(
                 id="setting",
                 name="Place and atmosphere",
-                prompt=(
-                    "Describe the place where this scene is taking place and "
-                    "its atmosphere: location, room type, furniture, time of "
-                    "day, lighting and mood. Do not describe the people."
-                ),
-                temperature=0.2,
-                max_tokens=384,
-                frame_position=0.5,
-            ),
-            ImageCaptionStep(
-                id="characters",
-                name="Characters",
-                prompt=(
-                    "Describe the characters in this scene: how many there "
-                    "are, their apparent gender and age range, hair, body, "
-                    "clothing, expressions and poses. Do not invent details "
-                    "that are not visible."
-                ),
+                pos=(320, 160),
                 temperature=0.2,
                 max_tokens=512,
                 frame_position=0.5,
             ),
-            VideoCaptionStep(
-                id="video_action",
-                name="Video action",
-                prompt=(
-                    "These frames are samples from a single video scene, in "
-                    "chronological order. Describe what happens in the scene: "
-                    "the action, how the people move, and how the scene "
-                    "changes from the first frame to the last. Be concrete."
+            LiteralNode(
+                id="prompt_characters",
+                name="Characters prompt",
+                pos=(0, 320),
+                text=(
+                    "Describe the characters in this scene: how many there are, "
+                    "their apparent gender and age range, hair, body, clothing, "
+                    "expressions and poses. Do not invent details that are not "
+                    "visible."
                 ),
+            ),
+            ImageNode(
+                id="characters",
+                name="Characters",
+                pos=(320, 320),
                 temperature=0.2,
                 max_tokens=768,
-                max_clip_seconds=15.0,
-                max_frames=4,
+                frame_position=0.5,
             ),
-            TagStep(
+            LiteralNode(
+                id="prompt_action",
+                name="Action prompt",
+                pos=(0, 480),
+                text=(
+                    "These frames are samples from a single video scene, in "
+                    "chronological order. Describe what happens in the scene: the "
+                    "action, how the people move, and how the scene changes from "
+                    "the first frame to the last. Be concrete."
+                ),
+            ),
+            VideoNode(
+                id="video_action",
+                name="Video action",
+                pos=(320, 480),
+                temperature=0.2,
+                max_tokens=1024,
+                max_clip_seconds=15.0,
+                max_frames=3,
+            ),
+            TemplateNode(
+                id="all_captions",
+                name="All scene captions",
+                pos=(640, 160),
+                template="{a}\n\n{b}\n\n{c}\n\n{d}",
+            ),
+            TemplateNode(
+                id="prompt_tags",
+                name="Tags prompt",
+                pos=(640, 480),
+                template=(
+                    "Pick the tags that apply to this scene from the allowed list. "
+                    "Use only tags from the list. Prefer specific tags over generic "
+                    "ones. Return at most {max_tags} tags.\n\n"
+                    "Allowed tags:\n{tag_list}\n\n"
+                    "Scene captions:\n{a}"
+                ),
+            ),
+            TagsNode(
                 id="tags",
                 name="Tags",
-                prompt=(
-                    "Pick the tags that apply to this scene from the allowed "
-                    "list. Use only tags from the list. Prefer specific tags "
-                    "over generic ones. Return at most {max_tags} tags.\n\n"
-                    "Allowed tags:\n{tag_list}\n\n"
-                    "Scene captions:\n{captions}\n\n"
-                    "Return JSON only, matching the given schema."
-                ),
+                pos=(960, 320),
                 system_prompt=TAG_SYSTEM_PROMPT,
                 temperature=0.0,
-                max_tokens=256,
+                max_tokens=512,
                 max_tags=20,
-                include_previous_captions=True,
-                json_schema={
-                    "type": "object",
-                    "properties": {
-                        "tags": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "maxItems": 20,
-                        }
-                    },
-                    "required": ["tags"],
-                    "additionalProperties": False,
-                },
+            ),
+            StoreTagsNode(
+                id="store_tags",
+                name="Store tags",
+                pos=(1280, 320),
+                allow_new=False,
+            ),
+            # -- media level (disabled by default: one extra request per item) --
+            CombineNode(
+                id="media_captions",
+                name="Every scene caption",
+                pos=(0, 680),
+            ),
+            TemplateNode(
+                id="title_prompt",
+                name="Title prompt",
+                pos=(320, 680),
+                template=(
+                    "Write a short title (at most 12 words) for this video, using "
+                    "the file name and the scene captions below.\n\n"
+                    "File name: {media_name}\n\n{a}"
+                ),
+            ),
+            PromptNode(
+                id="title",
+                name="Media title",
+                enabled=False,
+                pos=(640, 680),
+                temperature=0.3,
+                max_tokens=128,
+            ),
+            StoreFieldNode(
+                id="store_title",
+                name="Store title",
+                enabled=False,
+                pos=(960, 680),
+                field="title",
             ),
         ],
+        edges=[
+            Edge(**{"from": "prompt_describe", "to": "describe", "to_port": "prompt"}),
+            Edge(**{"from": "prompt_setting", "to": "setting", "to_port": "prompt"}),
+            Edge(**{"from": "prompt_characters", "to": "characters", "to_port": "prompt"}),
+            Edge(**{"from": "prompt_action", "to": "video_action", "to_port": "prompt"}),
+            Edge(**{"from": "describe", "to": "all_captions", "to_port": "a"}),
+            Edge(**{"from": "setting", "to": "all_captions", "to_port": "b"}),
+            Edge(**{"from": "characters", "to": "all_captions", "to_port": "c"}),
+            Edge(**{"from": "video_action", "to": "all_captions", "to_port": "d"}),
+            Edge(**{"from": "all_captions", "to": "prompt_tags", "to_port": "a"}),
+            Edge(**{"from": "prompt_tags", "to": "tags", "to_port": "prompt"}),
+            Edge(
+                **{
+                    "from": "tags",
+                    "from_port": "tags",
+                    "to": "store_tags",
+                    "to_port": "tags",
+                }
+            ),
+            Edge(**{"from": "all_captions", "to": "media_captions", "to_port": "items"}),
+            Edge(**{"from": "media_captions", "to": "title_prompt", "to_port": "a"}),
+            Edge(**{"from": "title_prompt", "to": "title", "to_port": "prompt"}),
+            Edge(**{"from": "title", "to": "store_title", "to_port": "value"}),
+        ],
+        default_image_model=None,
+        default_video_model=None,
+        default_text_model=None,
     )

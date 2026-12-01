@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>oznach</title>
+  <link rel="stylesheet" href="/vendor/litegraph.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -119,6 +120,9 @@
         <div class="panel-head">
           <h2>Pipeline</h2>
           <div class="row">
+            <select id="node-palette" title="node type to add"></select>
+            <button id="node-add">+ Add node</button>
+            <button id="graph-fit" title="zoom to fit every node">Fit view</button>
             <label class="check"><input type="checkbox" id="pipeline-raw-toggle" /> raw JSON</label>
             <button id="pipeline-reload">Reload</button>
             <button id="pipeline-reset">Reset to defaults</button>
@@ -126,22 +130,33 @@
           </div>
         </div>
         <p class="hint">
-          Steps run in order for every scene. Prompt placeholders:
-          <code>{captions}</code>, <code>{tag_list}</code>, <code>{max_tags}</code>,
-          <code>{media_path}</code>, <code>{scene_index}</code>, <code>{scene_start}</code>,
-          <code>{scene_end}</code>, <code>{scene_duration}</code>.
+          Drag from an output dot to an input dot to connect nodes, and press
+          Delete to remove the selected node. Values flow along typed wires:
+          <code>text</code> and <code>tags</code>. A node's <em>level</em> is
+          derived from what feeds it — nodes fed by scene captions run once per
+          scene, nodes fed by a <em>combine</em> block run once per media item.
+          Template placeholders: <code>{a}</code>…<code>{d}</code> for inputs,
+          <code>{media_name}</code>, <code>{scene_index}</code>,
+          <code>{scene_start}</code>, <code>{scene_end}</code>,
+          <code>{tag_list}</code>, <code>{max_tags}</code>.
         </p>
         <div id="pipeline-output" class="output"></div>
 
-        <div id="pipeline-form">
-          <div class="form-grid">
-            <label>Name <input id="pl-name" type="text" /></label>
-            <label>Version <input id="pl-version" type="number" min="1" /></label>
-            <label class="wide">Notes <textarea id="pl-notes" rows="2"></textarea></label>
+        <div id="pipeline-graph-wrap">
+          <div class="graph-layout">
+            <div class="graph-canvas"><canvas id="graph"></canvas></div>
+            <aside class="graph-side" id="graph-side"></aside>
           </div>
 
-          <fieldset class="editor-section">
-            <legend>Scene detection</legend>
+          <details class="editor-section" id="graph-pipeline-settings">
+            <summary>Pipeline settings</summary>
+            <div class="form-grid">
+              <label>Name <input id="pl-name" type="text" /></label>
+              <label>Version <input id="pl-version" type="number" min="1" /></label>
+              <label class="wide">Notes <textarea id="pl-notes" rows="2"></textarea></label>
+            </div>
+
+            <h3 class="section-title">Scene detection</h3>
             <div class="form-grid">
               <label class="check"><input type="checkbox" id="sd-enabled" /> enabled</label>
               <label>Threshold <input id="sd-threshold" type="number" step="0.01" min="0.01" max="1" /></label>
@@ -150,24 +165,20 @@
               <label>Skip start (s) <input id="sd-skip-start" type="number" step="0.1" min="0" /></label>
               <label>Skip end (s) <input id="sd-skip-end" type="number" step="0.1" min="0" /></label>
             </div>
-          </fieldset>
 
-          <fieldset class="editor-section">
-            <legend>Pipeline-wide defaults</legend>
+            <h3 class="section-title">Defaults for every model call</h3>
             <p class="hint">
-              Applied to every step. A step can override the system prompt; the
-              reply prefix is the assistant prefill (llama.cpp continues it, so
-              the model never opens with a refusal). Steps that constrain output
-              with a JSON schema — tag steps — never get a prefix.
+              A node's own system prompt wins. The reply prefix is the assistant
+              prefill (llama.cpp continues it, so the model never opens with a
+              refusal); nodes that constrain output with a JSON schema never get
+              one.
             </p>
             <div class="form-grid">
               <label class="wide">System prompt <textarea id="pl-system" rows="3" spellcheck="false" placeholder="optional"></textarea></label>
               <label>Reply prefix <input id="pl-prefix" type="text" spellcheck="false" placeholder="off, e.g. The scene shows" /></label>
             </div>
-          </fieldset>
 
-          <fieldset class="editor-section">
-            <legend>Default models</legend>
+            <h3 class="section-title">Default models</h3>
             <p class="hint">Suggestions come from <code>/v1/models</code> — you can still type any model id. <span id="models-status"></span></p>
             <div class="form-grid">
               <label>Image model <input id="pl-image-model" type="text" list="model-options-image" placeholder="server default" autocomplete="off" spellcheck="false" /></label>
@@ -177,25 +188,13 @@
             <datalist id="model-options-image"></datalist>
             <datalist id="model-options-video"></datalist>
             <datalist id="model-options-text"></datalist>
-          </fieldset>
-
-          <div class="editor-section">
-            <div class="panel-head">
-              <h3 class="section-title">Steps</h3>
-              <div class="row">
-                <button type="button" data-add-step="image">+ Image step</button>
-                <button type="button" data-add-step="video">+ Video step</button>
-                <button type="button" data-add-step="tags">+ Tags step</button>
-              </div>
-            </div>
-            <div id="steps-editor" class="steps-editor"></div>
-          </div>
+          </details>
         </div>
 
         <div id="pipeline-raw" hidden>
           <textarea id="pipeline-json" spellcheck="false"></textarea>
           <div class="row">
-            <button id="pipeline-apply-json">Apply JSON to form</button>
+            <button id="pipeline-apply-json">Apply JSON to graph</button>
           </div>
         </div>
       </div>
@@ -301,6 +300,7 @@
     </article>
   </template>
 
+  <script src="/vendor/litegraph.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

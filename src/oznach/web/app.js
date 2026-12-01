@@ -17,6 +17,16 @@ const state = {
   // Dashboard: ids ticked in the media list, and the running bulk job.
   selected: new Set(),
   bulkJob: null,
+  // Pipeline editor: node type registry, the working graph and the canvas.
+  nodeSpecs: null,
+  nodeTypeList: null,
+  nodeClasses: null,
+  pipelineDraft: null,
+  lgCanvas: null,
+  lgGraph: null,
+  lgById: null,
+  selectedNodeId: null,
+  graphDirty: false,
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -543,27 +553,40 @@ function renderSceneTags(box, scene) {
   );
 }
 
+function outputCard(output) {
+  const head = el("div", { class: "step" }, output.node_name || output.node_id);
+  if (output.finish_reason === "length") {
+    head.append(
+      el(
+        "span",
+        {
+          class: "caption-warning",
+          title: "the model hit its token/context limit — raise max_tokens or reduce max_frames",
+        },
+        "truncated"
+      )
+    );
+  }
+  if (output.kind === "tags") {
+    const names = (() => {
+      try {
+        return JSON.parse(output.text);
+      } catch {
+        return [];
+      }
+    })();
+    return el(
+      "div",
+      { class: "caption" },
+      head,
+      el("div", { class: "text" }, names.join(", ") || output.text)
+    );
+  }
+  return el("div", { class: "caption" }, head, el("div", { class: "text" }, output.text));
+}
+
 function renderSceneCaptions(box, scene) {
-  box.replaceChildren(
-    ...(scene.captions || [])
-      .filter((caption) => caption.method !== "tags")
-      .map((caption) => {
-        const step = el("div", { class: "step" }, caption.step_name || caption.step_id);
-        if (caption.finish_reason === "length") {
-          step.append(
-            el(
-              "span",
-              {
-                class: "caption-warning",
-                title: "the model hit its token/context limit — raise max_tokens or reduce max_frames",
-              },
-              "truncated"
-            )
-          );
-        }
-        return el("div", { class: "caption" }, step, el("div", { class: "text" }, caption.text));
-      })
-  );
+  box.replaceChildren(...(scene.outputs || []).map(outputCard));
 }
 
 function sceneTimeLabel(scene) {
@@ -645,7 +668,7 @@ function paintMediaCaption(job) {
   if (label) {
     if (stopping) label.textContent = "stopping…";
     else if (waiting) label.textContent = job.status === "queued" ? "queuing…" : "captioning…";
-    else label.textContent = `${finished}/${total} steps`;
+    else label.textContent = `${finished}/${total} nodes`;
   }
 }
 
@@ -783,7 +806,7 @@ async function startSceneCaption(article, scene) {
       applySceneUpdate(article, await api(`/api/scenes/${scene.id}`));
       toast("caption job stopped", "info");
     } else {
-      // A failed job may still have captioned some steps: show what landed.
+      // A failed job may still have produced outputs: show what landed.
       applySceneUpdate(article, await api(`/api/scenes/${scene.id}`));
       throw new Error(finished.error || `job ${finished.status}`);
     }
@@ -830,6 +853,29 @@ async function openMedia(id) {
       el("a", { class: "button", href: `/api/media/${detail.id}/file`, target: "_blank" }, "Open file")
     )
   );
+  if (detail.title) {
+    children.push(
+      el(
+        "div",
+        { class: "media-title" },
+        el("span", { class: "hint" }, "title"),
+        el("strong", {}, detail.title)
+      )
+    );
+  }
+  if (detail.description) {
+    children.push(el("p", { class: "hint" }, detail.description));
+  }
+  if ((detail.outputs || []).length) {
+    children.push(
+      el(
+        "div",
+        { class: "media-outputs" },
+        el("h4", {}, "Per-media results"),
+        ...detail.outputs.filter((output) => output.kind !== "value").map(outputCard)
+      )
+    );
+  }
   let videoEl = null;
   if (detail.kind === "video") {
     videoEl = el("video", {
@@ -885,62 +931,15 @@ async function openMedia(id) {
 }
 
 /* ------------------------------------------------------------- pipeline */
-const STEP_LABELS = { image: "Image", video: "Video", tags: "Tags" };
+// Nodes are drawn on a litegraph canvas; every editable field lives in the DOM
+// side panel. The graph JSON is the source of truth, the canvas is a view.
 
-function stepDefaults(type) {
-  const base = {
-    type,
-    id: type === "tags" ? "tags" : "step",
-    name: "",
-    enabled: true,
-    prompt: "",
-    system_prompt: null,
-    temperature: 0.2,
-    top_p: null,
-    max_tokens: 512,
-    json_schema: null,
-    include_previous_captions: false,
-  };
-  if (type === "image") {
-    return {
-      ...base,
-      name: "Scene description",
-      prompt: "Describe this scene in detail: the people, what they are doing, their clothing and appearance, the setting, and the lighting. Be concrete and factual.",
-      frame_position: 0.5,
-      max_side: null,
-      max_pixels: null,
-    };
-  }
-  if (type === "video") {
-    return {
-      ...base,
-      name: "Video action",
-      prompt: "These frames are samples from a single video scene, in chronological order. Describe what happens in the scene: the action, how the people move, and how the scene changes from the first frame to the last.",
-      max_clip_seconds: 12,
-      max_frames: 4,
-      max_side: null,
-      max_pixels: null,
-    };
-  }
-  return {
-    ...base,
-    name: "Tags",
-    prompt: "Pick the tags that apply to this scene from the allowed list. Use only tags from the list. Prefer specific tags over generic ones. Return at most {max_tags} tags.\n\nAllowed tags:\n{tag_list}\n\nScene captions:\n{captions}\n\nReturn JSON only, matching the given schema.",
-    include_previous_captions: true,
-    max_tags: 20,
-    allow_new_tags: false,
-    min_confidence: 0,
-    scope: "scene",
-  };
-}
-
-function uniqueStepId(base, steps) {
-  const used = new Set(steps.map((step) => step.id));
-  if (!used.has(base)) return base;
-  let index = 2;
-  while (used.has(`${base}_${index}`)) index += 1;
-  return `${base}_${index}`;
-}
+const NODE_GROUP_COLORS = {
+  source: { color: "#3b6f5c", bgcolor: "#22453a" },
+  llm: { color: "#5b4f86", bgcolor: "#322c4d" },
+  aggregate: { color: "#8a6a2f", bgcolor: "#4a3a1c" },
+  sink: { color: "#8a4457", bgcolor: "#4a2431" },
+};
 
 function emptyToNull(value) {
   const trimmed = String(value ?? "").trim();
@@ -963,17 +962,546 @@ function labelled(text, input, { wide = false } = {}) {
   return el("label", { class: wide ? "wide" : "" }, text, input);
 }
 
-function checkbox(label, className, checked) {
+function checkbox(label, className, checked, onChange) {
+  const input = el("input", { type: "checkbox", class: className, checked });
+  if (onChange) input.addEventListener("change", () => onChange(input));
+  return el("label", { class: "check" }, input, label);
+}
+
+function nodeSpec(type) {
+  return state.nodeSpecs ? state.nodeSpecs[type] : null;
+}
+
+function specDefaults(spec) {
+  const fields = {};
+  for (const widget of spec.widgets || []) {
+    fields[widget.name] = widget.default === undefined ? null : structuredClone(widget.default);
+  }
+  return fields;
+}
+
+function uniqueNodeId(base, nodes) {
+  const used = new Set(nodes.map((node) => node.id));
+  if (!used.has(base)) return base;
+  for (let index = 2; ; index += 1) {
+    const candidate = `${base}_${index}`;
+    if (!used.has(candidate)) return candidate;
+  }
+}
+
+const LLM_TYPES = new Set(["prompt", "image", "video", "tags"]);
+
+function previewFor(draft) {
+  if (!draft) return "";
+  if (draft.type === "literal") return draft.text || "";
+  if (draft.type === "template") return draft.template || "";
+  if (draft.type === "combine") return draft.label || "";
+  if (draft.type === "store_tags") return "writes scene tags";
+  if (draft.type === "store_field") return `→ media.${draft.field || "title"}`;
+  return "";
+}
+
+function truncate(text, limit = 260) {
+  const value = String(text || "");
+  return value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
+}
+
+//: Wrap a preview into the few lines a node can show without a DOM editor.
+function wrapPreview(text, width = 33, maxLines = 5) {
+  const lines = [];
+  for (const paragraph of truncate(text, width * maxLines).split("\n")) {
+    let rest = paragraph;
+    while (rest.length && lines.length < maxLines) {
+      lines.push(rest.slice(0, width));
+      rest = rest.slice(width);
+    }
+    if (lines.length >= maxLines) break;
+  }
+  const flat = lines.slice(0, maxLines);
+  if (flat.length === maxLines && String(text).length > width * (maxLines - 1)) {
+    flat[maxLines - 1] = `${flat[maxLines - 1].slice(0, width - 1)}…`;
+  }
+  return flat.join("\n");
+}
+
+function draftNode(nodeId) {
+  return (state.pipelineDraft?.nodes || []).find((node) => node.id === nodeId) || null;
+}
+
+function paintDirty() {
+  const save = $("#pipeline-save");
+  if (!save) return;
+  save.textContent = state.graphDirty ? "Save •" : "Save";
+  save.classList.toggle("dirty", Boolean(state.graphDirty));
+}
+
+/* -- litegraph <> graph JSON ------------------------------------------- */
+//: litegraph packs ports at 20px from the top of the node, so the preview text
+//: has to start below them to stay readable.
+function previewTop(slots) {
+  return 24 + Math.max(1, slots) * 20;
+}
+
+function registerNodeClasses() {
+  if (state.nodeClasses || typeof LiteGraph === "undefined") return;
+  state.nodeClasses = {};
+  for (const spec of state.nodeTypeList) {
+    const group = NODE_GROUP_COLORS[spec.group] || NODE_GROUP_COLORS.llm;
+    function OzNode() {
+      this.flags = {};
+      this.properties = {};
+      for (const port of spec.inputs || []) {
+        this.addInput(port.name, port.type);
+      }
+      for (const port of spec.outputs || []) {
+        this.addOutput(port.name, port.type);
+      }
+      const slots = Math.max((spec.inputs || []).length, (spec.outputs || []).length);
+      this.size = [230, previewTop(slots) + 60];
+      this.color = group.color;
+      this.bgcolor = group.bgcolor;
+      this.previewText = "";
+      this.ozEnabled = true;
+    }
+    OzNode.title = spec.label;
+    OzNode.prototype.onDrawForeground = function drawNodeBody(ctx) {
+      if (this.flags?.collapsed || !this.previewText) return;
+      const top = previewTop(Math.max((this.inputs || []).length, (this.outputs || []).length));
+      ctx.save();
+      // Keep the preview inside the node body: litegraph does not clip for us.
+      ctx.beginPath();
+      ctx.rect(4, top - 11, this.size[0] - 8, this.size[1] - top + 8);
+      ctx.clip();
+      ctx.font = "11px monospace";
+      ctx.fillStyle = this.ozEnabled === false ? "rgba(255,255,255,0.35)" : "rgba(255,255,255,0.72)";
+      let y = top;
+      for (const line of String(this.previewText).split("\n")) {
+        ctx.fillText(line, 10, y);
+        y += 12;
+      }
+      ctx.restore();
+    };
+    LiteGraph.registerNodeType(`oznach/${spec.type}`, OzNode);
+    state.nodeClasses[spec.type] = OzNode;
+  }
+}
+
+function buildGraph() {
+  const graph = new LGraph();
+  const byId = new Map();
+  for (const draft of state.pipelineDraft.nodes) {
+    const Ctor = state.nodeClasses[draft.type];
+    if (!Ctor) continue;
+    const node = new Ctor();
+    node.ozId = draft.id;
+    node.title = draft.name || nodeSpec(draft.type).label;
+    node.ozEnabled = draft.enabled !== false;
+    node.pos = Array.isArray(draft.pos) && draft.pos.length === 2 ? [...draft.pos] : [0, 0];
+    graph.add(node);
+    byId.set(draft.id, node);
+  }
+  for (const edge of state.pipelineDraft.edges) {
+    const from = byId.get(edge.from);
+    const to = byId.get(edge.to);
+    if (!from || !to) continue;
+    const fromSlot = (from.outputs || []).findIndex((port) => port.name === (edge.from_port || "text"));
+    const toSlot = (to.inputs || []).findIndex((port) => port.name === edge.to_port);
+    if (fromSlot < 0 || toSlot < 0) continue;
+    from.connect(fromSlot, to, toSlot);
+  }
+  graph.onNodeRemoved = onCanvasNodeRemoved;
+  return { graph, byId };
+}
+
+function refreshPreviews() {
+  if (!state.lgById) return;
+  const byId = new Map(state.pipelineDraft.nodes.map((node) => [node.id, node]));
+  for (const draft of state.pipelineDraft.nodes) {
+    const spec = nodeSpec(draft.type);
+    if (!spec) continue;
+    // A model call has no text of its own: show the prompt it is wired to, so
+    // the graph reads like the prompt list it replaced.
+    const upstream = state.pipelineDraft.edges.find(
+      (candidate) =>
+        candidate.to === draft.id &&
+        previewFor(byId.get(candidate.from)) &&
+        !LLM_TYPES.has(byId.get(candidate.from)?.type)
+    );
+    let text = previewFor(draft);
+    if (!text) {
+      text = upstream
+        ? previewFor(byId.get(upstream.from))
+        : LLM_TYPES.has(draft.type)
+          ? "(connect a prompt)"
+          : "";
+    }
+    const lgNode = state.lgById.get(draft.id);
+    if (!lgNode) continue;
+    lgNode.previewText = text ? wrapPreview(text) : "";
+    const slots = Math.max((spec.inputs || []).length, (spec.outputs || []).length);
+    const lines = lgNode.previewText ? lgNode.previewText.split("\n").length : 0;
+    lgNode.size[1] = Math.max(62, previewTop(slots) + lines * 12 + 6);
+    lgNode.title = draft.name || spec.label;
+    lgNode.ozEnabled = draft.enabled !== false;
+    if (draft.enabled === false) {
+      lgNode.title_color = "#8a8f9c";
+    } else {
+      delete lgNode.title_color;
+    }
+    if (state.lgCanvas) state.lgCanvas.setDirty(true);
+  }
+}
+
+function fitGraphView(scaleLimit = 0.45) {
+  const nodes = state.lgGraph?._nodes || [];
+  const canvas = $("#graph");
+  if (!nodes.length || !canvas) return;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    minX = Math.min(minX, node.pos[0]);
+    minY = Math.min(minY, node.pos[1] - 30);
+    maxX = Math.max(maxX, node.pos[0] + node.size[0]);
+    maxY = Math.max(maxY, node.pos[1] + node.size[1]);
+  }
+  const pad = 30;
+  const scale = Math.max(
+    scaleLimit,
+    Math.min(1, (canvas.width - pad * 2) / Math.max(1, maxX - minX), (canvas.height - pad * 2) / Math.max(1, maxY - minY))
+  );
+  const ds = state.lgCanvas.ds;
+  ds.scale = scale;
+  ds.offset[0] = pad / scale - minX;
+  ds.offset[1] = pad / scale - minY;
+  state.lgCanvas.setDirty(true, true);
+}
+
+function renderGraph() {
+  if (typeof LiteGraph === "undefined") {
+    $("#pipeline-output").textContent =
+      "litegraph failed to load; use the raw JSON editor below to edit the graph";
+    return;
+  }
+  registerNodeClasses();
+  const { graph, byId } = buildGraph();
+  const canvasEl = $("#graph");
+  if (!state.lgCanvas) {
+    state.lgCanvas = new LGraphCanvas(canvasEl, graph);
+    state.lgCanvas.clear_background_color = true;
+    state.lgCanvas.background_image = "";
+    state.lgCanvas.links_render_mode = LiteGraph.SPLINE_LINK;
+    state.lgCanvas.show_info = false;
+    state.lgCanvas.render_canvas_border = false;
+    state.lgCanvas.round_radius = 6;
+    state.lgCanvas.onNodeSelected = (node) => {
+      state.selectedNodeId = node.ozId;
+      renderSidePanel(node.ozId);
+    };
+    state.lgCanvas.onNodeDeselected = () => {
+      state.selectedNodeId = null;
+      renderSidePanel(null);
+    };
+    state.lgCanvas.onNodeMoved = () => afterGraphEdit(true);
+    canvasEl.addEventListener("mouseup", () => afterGraphEdit(false));
+    window.addEventListener("resize", () => {
+      if (!state.lgCanvas) return;
+      state.lgCanvas.resize();
+      state.lgCanvas.setDirty(true);
+    });
+  } else {
+    state.lgCanvas.setGraph(graph);
+  }
+  state.lgGraph = graph;
+  state.lgById = byId;
+  refreshPreviews();
+  const fitCanvas = () => {
+    if (!state.lgCanvas) return;
+    state.lgCanvas.resize();
+    state.lgCanvas.setDirty(true, true);
+  };
+  requestAnimationFrame(fitCanvas);
+  setTimeout(() => {
+    fitCanvas();
+    if (state.pendingFit) {
+      fitGraphView();
+      state.pendingFit = false;
+    }
+  }, 60);
+}
+
+function onCanvasNodeRemoved(node) {
+  if (!node || !node.ozId) return;
+  state.pipelineDraft.nodes = state.pipelineDraft.nodes.filter((draft) => draft.id !== node.ozId);
+  syncEdges();
+  state.graphDirty = true;
+  paintDirty();
+  if (state.selectedNodeId === node.ozId) renderSidePanel(null);
+}
+
+function syncPositions() {
+  for (const draft of state.pipelineDraft.nodes) {
+    const lgNode = state.lgById?.get(draft.id);
+    if (lgNode) draft.pos = [Math.round(lgNode.pos[0]), Math.round(lgNode.pos[1])];
+  }
+}
+
+function syncEdges() {
+  const edges = [];
+  for (const [linkId, link] of Object.entries(state.lgGraph.links || {})) {
+    if (!Array.isArray(link)) continue;
+    const [, originId, originSlot, targetId, targetSlot] = link;
+    if (linkId === undefined) continue;
+    const from = state.lgGraph.getNodeById(originId);
+    const to = state.lgGraph.getNodeById(targetId);
+    if (!from || !to) continue;
+    edges.push({
+      from: from.ozId,
+      from_port: from.outputs?.[originSlot]?.name || "text",
+      to: to.ozId,
+      to_port: to.inputs?.[targetSlot]?.name || "prompt",
+    });
+  }
+  state.pipelineDraft.edges = edges;
+}
+
+function graphSignature() {
+  const nodes = (state.pipelineDraft?.nodes || []).map((node) => [
+    node.id,
+    node.pos ? [Math.round(node.pos[0]), Math.round(node.pos[1])] : null,
+  ]);
+  const edges = (state.pipelineDraft?.edges || [])
+    .map((edge) => [edge.from, edge.from_port, edge.to, edge.to_port])
+    .sort();
+  return JSON.stringify([nodes, edges]);
+}
+
+function afterGraphEdit(movedOnly) {
+  if (!state.lgGraph) return;
+  const before = graphSignature();
+  syncPositions();
+  if (!movedOnly) syncEdges();
+  refreshPreviews();
+  // Selecting a node also emits mouseup; only a real change is worth a save.
+  if (graphSignature() !== before) {
+    state.graphDirty = true;
+    paintDirty();
+  }
+}
+
+/* -- side panel --------------------------------------------------------- */
+function widgetInput(widget, value, onInput) {
+  const common = { class: "w-input" };
+  if (widget.kind === "toggle") {
+    const input = el("input", { type: "checkbox", checked: Boolean(value) });
+    input.addEventListener("change", () => onInput(input.checked));
+    return input;
+  }
+  if (widget.kind === "combo") {
+    const select = el("select", common);
+    for (const option of widget.options || []) {
+      select.append(el("option", { value: option, selected: option === value }, option));
+    }
+    select.addEventListener("change", () => onInput(select.value));
+    return select;
+  }
+  if (widget.kind === "textarea" || widget.kind === "json") {
+    const text = widget.kind === "json" && value !== null && value !== undefined
+      ? JSON.stringify(value, null, 2)
+      : value ?? "";
+    const area = el("textarea", { ...common, rows: widget.kind === "json" ? 5 : 3, spellcheck: "false" });
+    area.value = text;
+    area.addEventListener("change", () => {
+      if (widget.kind === "json") {
+        const raw = area.value.trim();
+        if (raw === "") {
+          onInput(null);
+          area.classList.remove("bad-input");
+          return;
+        }
+        try {
+          onInput(JSON.parse(raw));
+          area.classList.remove("bad-input");
+        } catch (error) {
+          area.classList.add("bad-input");
+          $("#pipeline-output").textContent = `${widget.name}: invalid JSON (${error.message})`;
+        }
+        return;
+      }
+      onInput(area.value);
+    });
+    return area;
+  }
+  const numeric = widget.kind === "number";
+  const input = el("input", {
+    ...common,
+    type: numeric ? "number" : "text",
+    value: value === null || value === undefined ? "" : String(value),
+    step: numeric ? String(widget.step ?? "any") : undefined,
+    min: numeric ? widget.minimum ?? undefined : undefined,
+    max: numeric ? widget.maximum ?? undefined : undefined,
+    spellcheck: "false",
+  });
+  input.addEventListener("change", () => {
+    if (!numeric) {
+      onInput(input.value === "" ? null : input.value);
+      return;
+    }
+    const raw = input.value.trim();
+    onInput(raw === "" ? null : Number(raw));
+  });
+  return input;
+}
+
+function setNodeField(draft, name, value) {
+  if (value === null && draft[name] === undefined) return;
+  draft[name] = value;
+  if (name === "type") return;
+  const lgNode = state.lgById?.get(draft.id);
+  if (lgNode && name === "enabled") lgNode.ozEnabled = value !== false;
+  if (lgNode && name === "name") lgNode.title = value || nodeSpec(draft.type).label;
+  refreshPreviews();
+  state.graphDirty = true;
+  paintDirty();
+}
+
+function portSummary(spec, draft) {
+  const edges = state.pipelineDraft.edges.filter((edge) => edge.to === draft.id);
+  const inputs = (spec.inputs || []).map((port) => {
+    const edge = edges.find((candidate) => candidate.to_port === port.name);
+    return el(
+      "div",
+      { class: "port-line" },
+      el("span", { class: `port-dot ${edge ? "on" : ""}` }),
+      `${port.name}: ${port.type}${port.level ? ` (per ${port.level})` : ""}`,
+      edge ? el("span", { class: "hint" }, ` ← ${edge.from}`) : port.optional
+        ? el("span", { class: "hint" }, " optional")
+        : el("span", { class: "hint bad" }, " required, not connected")
+    );
+  });
+  if (!inputs.length) inputs.push(el("div", { class: "hint" }, "no inputs"));
+  const outputs = (spec.outputs || []).map((port) =>
+    el("div", { class: "port-line" }, el("span", { class: "port-dot on" }), `${port.name}: ${port.type}`)
+  );
   return el(
-    "label",
-    { class: "check" },
-    el("input", { type: "checkbox", class: className, checked }),
-    label
+    "div",
+    { class: "ports" },
+    el("div", { class: "ports-title" }, "inputs"),
+    ...inputs,
+    outputs.length ? el("div", { class: "ports-title" }, "outputs") : null,
+    ...outputs
   );
 }
 
-function renderPipelineEditor(pipeline) {
-  state.pipelineDraft = structuredClone(pipeline);
+function renderSidePanel(nodeId) {
+  const side = $("#graph-side");
+  if (!side) return;
+  const draft = nodeId ? draftNode(nodeId) : null;
+  if (!draft) {
+    const nodes = state.pipelineDraft?.nodes || [];
+    side.replaceChildren(
+      el("p", { class: "hint" }, "Select a node to edit it. Drag from an output dot to an input dot to connect; press Delete to remove a selected node."),
+      el("p", { class: "hint" }, `${nodes.length} nodes, ${(state.pipelineDraft?.edges || []).length} connections`),
+      el(
+        "div",
+        { class: "side-legend" },
+        ...Object.entries(NODE_GROUP_COLORS).map(([group, colors]) =>
+          el("span", { class: "legend-item" }, el("span", { class: "legend-swatch", style: `background:${colors.color}` }), group)
+        )
+      )
+    );
+    return;
+  }
+  const spec = nodeSpec(draft.type);
+  const parts = [
+    el(
+      "div",
+      { class: "side-head" },
+      el("strong", {}, spec.label),
+      el("code", { class: "node-id" }, draft.id)
+    ),
+    labelled("Name", (() => {
+      const input = el("input", { type: "text", class: "w-input", value: draft.name || "", placeholder: spec.label });
+      input.addEventListener("change", () => {
+        setNodeField(draft, "name", input.value);
+        renderSidePanel(draft.id);
+      });
+      return input;
+    })()),
+    checkbox("enabled", "w-enabled", draft.enabled !== false, (input) => {
+      setNodeField(draft, "enabled", input.checked);
+    }),
+    portSummary(spec, draft),
+  ];
+  if (spec.description) parts.push(el("p", { class: "hint" }, spec.description));
+  for (const widget of spec.widgets || []) {
+    parts.push(
+      labelled(
+        widget.label || widget.name,
+        widgetInput(widget, draft[widget.name], (value) => setNodeField(draft, widget.name, value)),
+        { wide: widget.kind === "textarea" || widget.kind === "json" }
+      )
+    );
+    if (widget.help) parts.push(el("p", { class: "hint widget-help" }, widget.help));
+  }
+  const remove = el("button", { class: "danger", type: "button" }, "Delete node");
+  remove.addEventListener("click", () => {
+    state.pipelineDraft.nodes = state.pipelineDraft.nodes.filter((node) => node.id !== draft.id);
+    renderGraph();
+    renderSidePanel(null);
+    state.graphDirty = true;
+    paintDirty();
+  });
+  const duplicate = el("button", { type: "button" }, "Duplicate");
+  duplicate.addEventListener("click", () => {
+    const copy = structuredClone(draft);
+    copy.id = uniqueNodeId(draft.id, state.pipelineDraft.nodes);
+    copy.pos = [draft.pos?.[0] ? draft.pos[0] + 40 : 40, draft.pos?.[1] ? draft.pos[1] + 40 : 40];
+    state.pipelineDraft.nodes.push(copy);
+    renderGraph();
+    renderSidePanel(copy.id);
+    state.graphDirty = true;
+    paintDirty();
+  });
+  parts.push(el("div", { class: "row" }, duplicate, remove));
+  side.replaceChildren(...parts);
+}
+
+/* -- palette ------------------------------------------------------------ */
+function viewCenter() {
+  const canvas = $("#graph");
+  const ds = state.lgCanvas?.ds;
+  if (!canvas || !ds) return [200, 200];
+  return [
+    canvas.width / 2 / ds.scale - ds.offset[0],
+    canvas.height / 2 / ds.scale - ds.offset[1],
+  ];
+}
+
+function addGraphNode() {
+  readPipelineSettings();
+  const type = $("#node-palette").value || state.nodeTypeList[0].type;
+  const spec = nodeSpec(type);
+  const [centerX, centerY] = viewCenter();
+  const draft = {
+    id: uniqueNodeId(type, state.pipelineDraft.nodes),
+    type,
+    name: "",
+    enabled: true,
+    pos: [Math.round(centerX - 115), Math.round(centerY - 40)],
+    ...specDefaults(spec),
+  };
+  state.pipelineDraft.nodes.push(draft);
+  state.selectedNodeId = draft.id;
+  renderGraph();
+  renderSidePanel(draft.id);
+  state.graphDirty = true;
+  paintDirty();
+}
+
+/* -- pipeline settings -------------------------------------------------- */
+function fillPipelineSettings(pipeline) {
   $("#pl-name").value = pipeline.name ?? "default";
   $("#pl-version").value = pipeline.version ?? 1;
   $("#pl-notes").value = pipeline.notes ?? "";
@@ -981,7 +1509,7 @@ function renderPipelineEditor(pipeline) {
   $("#pl-prefix").value = pipeline.reply_prefix ?? "";
   const detection = pipeline.scene_detection ?? {};
   $("#sd-enabled").checked = detection.enabled !== false;
-  $("#sd-threshold").value = detection.threshold ?? 0.35;
+  $("#sd-threshold").value = detection.threshold ?? 0.1;
   $("#sd-min").value = detection.min_scene_seconds ?? 1;
   $("#sd-max").value = detection.max_scene_seconds ?? "";
   $("#sd-skip-start").value = detection.skip_start_seconds ?? 0;
@@ -989,11 +1517,11 @@ function renderPipelineEditor(pipeline) {
   $("#pl-image-model").value = pipeline.default_image_model ?? "";
   $("#pl-video-model").value = pipeline.default_video_model ?? "";
   $("#pl-text-model").value = pipeline.default_text_model ?? "";
-  renderSteps();
 }
 
-function readPipelineMeta() {
+function readPipelineSettings() {
   const draft = state.pipelineDraft;
+  if (!draft) return;
   draft.name = $("#pl-name").value.trim() || "default";
   draft.version = Math.max(1, numberOr($("#pl-version").value, 1));
   draft.notes = $("#pl-notes").value;
@@ -1001,7 +1529,7 @@ function readPipelineMeta() {
   draft.reply_prefix = emptyToNull($("#pl-prefix").value);
   draft.scene_detection = {
     enabled: $("#sd-enabled").checked,
-    threshold: Math.min(1, Math.max(0.01, numberOr($("#sd-threshold").value, 0.35))),
+    threshold: Math.min(1, Math.max(0.01, numberOr($("#sd-threshold").value, 0.1))),
     min_scene_seconds: Math.max(0, numberOr($("#sd-min").value, 0)),
     max_scene_seconds: nullableNumber($("#sd-max").value),
     skip_start_seconds: Math.max(0, numberOr($("#sd-skip-start").value, 0)),
@@ -1012,339 +1540,37 @@ function readPipelineMeta() {
   draft.default_text_model = emptyToNull($("#pl-text-model").value);
 }
 
-function typeFields(step) {
-  if (step.type === "image") {
-    return [
-      labelled(
-        "Frame position (0 = start, 1 = end)",
-        el("input", {
-          type: "number",
-          class: "f-frame-position",
-          step: "0.05",
-          min: "0",
-          max: "1",
-          value: step.frame_position ?? 0.5,
-        })
-      ),
-      labelled(
-        "Max side (px, optional)",
-        el("input", {
-          type: "number",
-          class: "f-max-side",
-          min: "64",
-          placeholder: "original",
-          value: step.max_side ?? "",
-        })
-      ),
-      labelled(
-        "Max pixels (optional, ~0.5 MP = 512000)",
-        el("input", {
-          type: "number",
-          class: "f-max-pixels",
-          min: "4096",
-          placeholder: "setting default",
-          value: step.max_pixels ?? "",
-        })
-      ),
-    ];
-  }
-  if (step.type === "video") {
-    return [
-      labelled(
-        "Max clip seconds",
-        el("input", {
-          type: "number",
-          class: "f-max-clip",
-          step: "0.5",
-          min: "0.1",
-          value: step.max_clip_seconds ?? 12,
-        })
-      ),
-      labelled(
-        "Max frames",
-        el("input", {
-          type: "number",
-          class: "f-max-frames",
-          min: "1",
-          max: "64",
-          value: step.max_frames ?? 4,
-        })
-      ),
-      labelled(
-        "Max side (px, optional)",
-        el("input", {
-          type: "number",
-          class: "f-max-side",
-          min: "64",
-          placeholder: "original",
-          value: step.max_side ?? "",
-        })
-      ),
-      labelled(
-        "Max pixels (optional, ~0.5 MP = 512000)",
-        el("input", {
-          type: "number",
-          class: "f-max-pixels",
-          min: "4096",
-          placeholder: "setting default",
-          value: step.max_pixels ?? "",
-        })
-      ),
-    ];
-  }
-  return [
-    labelled(
-      "Max tags",
-      el("input", {
-        type: "number",
-        class: "f-max-tags",
-        min: "1",
-        max: "200",
-        value: step.max_tags ?? 20,
-      })
-    ),
-    labelled(
-      "Min confidence",
-      el("input", {
-        type: "number",
-        class: "f-min-confidence",
-        step: "0.01",
-        min: "0",
-        max: "1",
-        value: step.min_confidence ?? 0,
-      })
-    ),
-    labelled(
-      "Scope",
-      el(
-        "select",
-        { class: "f-tag-scope" },
-        el("option", { value: "scene", selected: (step.scope ?? "scene") === "scene" }, "per scene"),
-        el("option", { value: "media", selected: step.scope === "media" }, "per media (one call)")
-      )
-    ),
-    checkbox("Allow new tags", "f-allow-new", step.allow_new_tags === true),
-  ];
+/* -- load / save -------------------------------------------------------- */
+function renderPipelineEditor(pipeline) {
+  state.pipelineDraft = structuredClone(pipeline);
+  state.pendingFit = true;
+  fillPipelineSettings(pipeline);
+  renderGraph();
+  renderSidePanel(state.selectedNodeId);
+  state.graphDirty = false;
+  paintDirty();
 }
 
-function stepCard(step, index) {
-  const card = el("article", {
-    class: "step-card",
-    dataset: { index: String(index), type: step.type },
-  });
-
-  const head = el(
-    "header",
-    { class: "step-head" },
-    el("span", { class: `step-badge type-${step.type}` }, STEP_LABELS[step.type] ?? step.type),
-    labelled(
-      "id",
-      el("input", { type: "text", class: "step-id", value: step.id, spellcheck: "false" })
-    ),
-    labelled(
-      "name",
-      el("input", { type: "text", class: "step-name", value: step.name ?? "", placeholder: "optional label" })
-    ),
-    checkbox("enabled", "step-enabled", step.enabled !== false),
-    el(
-      "div",
-      { class: "step-actions" },
-      el("button", { type: "button", dataset: { action: "up" }, title: "move up" }, "↑"),
-      el("button", { type: "button", dataset: { action: "down" }, title: "move down" }, "↓"),
-      el("button", { type: "button", dataset: { action: "duplicate" }, title: "duplicate" }, "⧉"),
-      el("button", { type: "button", dataset: { action: "delete" }, class: "danger", title: "delete" }, "✕")
-    )
+async function loadNodeTypes() {
+  if (state.nodeTypeList) return;
+  const payload = await api("/api/pipeline/node-types");
+  state.nodeTypeList = payload.node_types;
+  state.nodeSpecs = Object.fromEntries(payload.node_types.map((spec) => [spec.type, spec]));
+  const palette = $("#node-palette");
+  const groups = ["source", "llm", "aggregate", "sink"];
+  palette.replaceChildren(
+    ...groups.flatMap((group) => {
+      const options = payload.node_types
+        .filter((spec) => spec.group === group)
+        .map((spec) => el("option", { value: spec.type }, spec.label));
+      return options;
+    })
   );
-
-  const prompt = labelled(
-    "Prompt",
-    el("textarea", { class: "step-prompt", rows: "4", spellcheck: "false" }, step.prompt ?? ""),
-    { wide: true }
-  );
-
-  const body = el(
-    "div",
-    { class: "form-grid" },
-    labelled(
-      "System prompt",
-      el(
-        "textarea",
-        {
-          class: "step-system",
-          rows: "3",
-          spellcheck: "false",
-          placeholder: "override the pipeline system prompt (optional)",
-        },
-        step.system_prompt ?? ""
-      ),
-      { wide: true }
-    ),
-    labelled(
-      "Temperature",
-      el("input", {
-        type: "number",
-        class: "step-temperature",
-        step: "0.05",
-        min: "0",
-        max: "2",
-        value: step.temperature ?? 0.2,
-      })
-    ),
-    labelled(
-      "Top P",
-      el("input", {
-        type: "number",
-        class: "step-top-p",
-        step: "0.01",
-        min: "0",
-        max: "1",
-        placeholder: "default",
-        value: step.top_p ?? "",
-      })
-    ),
-    labelled(
-      "Max tokens",
-      el("input", {
-        type: "number",
-        class: "step-max-tokens",
-        min: "1",
-        value: step.max_tokens ?? 512,
-      })
-    ),
-    checkbox("include previous captions", "step-include-prev", step.include_previous_captions === true)
-  );
-
-  const typeBox = el("div", { class: "form-grid type-fields" }, ...typeFields(step));
-
-  const schemaText = step.json_schema ? JSON.stringify(step.json_schema, null, 2) : "";
-  const advanced = el(
-    "details",
-    { class: "advanced" },
-    el("summary", {}, "JSON schema / advanced"),
-    el("textarea", {
-      class: "step-json-schema",
-      rows: "5",
-      spellcheck: "false",
-      placeholder: "optional JSON schema for constrained decoding",
-    }, schemaText)
-  );
-
-  card.append(head, prompt, body, typeBox, advanced);
-  return card;
-}
-
-function renderSteps() {
-  const container = $("#steps-editor");
-  container.replaceChildren(
-    ...state.pipelineDraft.steps.map((step, index) => stepCard(step, index))
-  );
-  if (!state.pipelineDraft.steps.length) {
-    container.append(
-      el("p", { class: "output" }, "No steps yet — add one with the buttons above.")
-    );
-  }
-}
-
-function findStepField(target) {
-  const card = target.closest(".step-card");
-  if (!card) return null;
-  const index = Number(card.dataset.index);
-  const step = state.pipelineDraft.steps[index];
-  if (!step) return null;
-  return { card, index, step };
-}
-
-function onStepInput(event) {
-  const found = findStepField(event.target);
-  if (!found) return;
-  const { card, step } = found;
-  const target = event.target;
-  const classes = target.classList;
-
-  if (classes.contains("step-id")) step.id = target.value.trim();
-  else if (classes.contains("step-name")) step.name = target.value;
-  else if (classes.contains("step-enabled")) step.enabled = target.checked;
-  else if (classes.contains("step-prompt")) step.prompt = target.value;
-  else if (classes.contains("step-system")) step.system_prompt = emptyToNull(target.value);
-  else if (classes.contains("step-temperature")) step.temperature = numberOr(target.value, 0.2);
-  else if (classes.contains("step-top-p")) step.top_p = nullableNumber(target.value);
-  else if (classes.contains("step-max-tokens")) step.max_tokens = Math.max(1, numberOr(target.value, 512));
-  else if (classes.contains("step-include-prev")) step.include_previous_captions = target.checked;
-  else if (classes.contains("f-frame-position")) step.frame_position = Math.min(1, Math.max(0, numberOr(target.value, 0.5)));
-  else if (classes.contains("f-max-side")) step.max_side = nullableNumber(target.value);
-  else if (classes.contains("f-max-pixels")) step.max_pixels = nullableNumber(target.value);
-  else if (classes.contains("f-max-clip")) step.max_clip_seconds = Math.max(0.1, numberOr(target.value, 12));
-  else if (classes.contains("f-max-frames")) step.max_frames = Math.max(1, Math.min(64, numberOr(target.value, 4)));
-  else if (classes.contains("f-max-tags")) step.max_tags = Math.max(1, Math.min(200, numberOr(target.value, 20)));
-  else if (classes.contains("f-min-confidence")) step.min_confidence = Math.min(1, Math.max(0, numberOr(target.value, 0)));
-  else if (classes.contains("f-tag-scope")) step.scope = target.value === "media" ? "media" : "scene";
-  else if (classes.contains("f-allow-new")) step.allow_new_tags = target.checked;
-  else if (classes.contains("step-json-schema")) {
-    const text = target.value.trim();
-    if (text === "") {
-      step.json_schema = null;
-      card.classList.remove("has-error");
-      delete card.dataset.schemaError;
-      return;
-    }
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("must be a JSON object");
-      }
-      step.json_schema = parsed;
-      card.classList.remove("has-error");
-      delete card.dataset.schemaError;
-    } catch (error) {
-      card.classList.add("has-error");
-      card.dataset.schemaError = "1";
-      $("#pipeline-output").textContent = `invalid JSON schema in step ${step.id}: ${error.message}`;
-    }
-  }
-}
-
-function onStepAction(event) {
-  const button = event.target.closest("button[data-action]");
-  if (!button) return;
-  const found = findStepField(button);
-  if (!found) return;
-  const { index } = found;
-  const steps = state.pipelineDraft.steps;
-  const action = button.dataset.action;
-
-  if ($$(".step-card.has-error").length) {
-    toast("fix the invalid JSON schema first", "bad");
-    return;
-  }
-
-  if (action === "delete") {
-    steps.splice(index, 1);
-  } else if (action === "up" && index > 0) {
-    [steps[index - 1], steps[index]] = [steps[index], steps[index - 1]];
-  } else if (action === "down" && index < steps.length - 1) {
-    [steps[index], steps[index + 1]] = [steps[index + 1], steps[index]];
-  } else if (action === "duplicate") {
-    const copy = structuredClone(steps[index]);
-    copy.id = uniqueStepId(copy.id, steps);
-    steps.splice(index + 1, 0, copy);
-  } else {
-    return;
-  }
-  renderSteps();
-}
-
-function addStep(type) {
-  readPipelineMeta();
-  const steps = state.pipelineDraft.steps;
-  const step = stepDefaults(type);
-  step.id = uniqueStepId(step.id, steps);
-  steps.push(step);
-  renderSteps();
-  $("#steps-editor").lastElementChild?.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
 async function loadPipeline() {
   try {
+    await loadNodeTypes();
     const pipeline = await api("/api/pipeline");
     state.pipeline = pipeline;
     renderPipelineEditor(pipeline);
@@ -1358,10 +1584,12 @@ async function loadPipeline() {
 function toggleRawPipeline() {
   const raw = $("#pipeline-raw-toggle").checked;
   if (raw) {
-    readPipelineMeta();
+    readPipelineSettings();
+    syncPositions();
+    syncEdges();
     $("#pipeline-json").value = JSON.stringify(state.pipelineDraft, null, 2);
   }
-  $("#pipeline-form").hidden = raw;
+  $("#pipeline-graph-wrap").hidden = raw;
   $("#pipeline-raw").hidden = !raw;
 }
 
@@ -1375,7 +1603,9 @@ function applyRawPipeline() {
     renderPipelineEditor(parsed);
     $("#pipeline-raw-toggle").checked = false;
     toggleRawPipeline();
-    $("#pipeline-output").textContent = "JSON applied to form";
+    $("#pipeline-output").textContent = "JSON applied to the graph";
+    state.graphDirty = true;
+    paintDirty();
   } catch (error) {
     $("#pipeline-output").textContent = `invalid JSON: ${error.message}`;
   }
@@ -1391,11 +1621,9 @@ async function savePipeline() {
       return;
     }
   } else {
-    readPipelineMeta();
-    if ($$(".step-card.has-error").length) {
-      $("#pipeline-output").textContent = "fix the invalid JSON schema before saving";
-      return;
-    }
+    readPipelineSettings();
+    syncPositions();
+    syncEdges();
     payload = state.pipelineDraft;
   }
   try {
@@ -1756,12 +1984,18 @@ function bind() {
   $("#pipeline-reset").addEventListener("click", resetPipeline);
   $("#pipeline-raw-toggle").addEventListener("change", toggleRawPipeline);
   $("#pipeline-apply-json").addEventListener("click", applyRawPipeline);
-  $$("[data-add-step]").forEach((button) => {
-    button.addEventListener("click", () => addStep(button.dataset.addStep));
-  });
-  $("#steps-editor").addEventListener("input", onStepInput);
-  $("#steps-editor").addEventListener("change", onStepInput);
-  $("#steps-editor").addEventListener("click", onStepAction);
+  $("#node-add").addEventListener("click", addGraphNode);
+  $("#graph-fit").addEventListener("click", () => fitGraphView());
+  for (const id of ["#pl-name", "#pl-version", "#pl-notes", "#pl-system", "#pl-prefix",
+    "#sd-enabled", "#sd-threshold", "#sd-min", "#sd-max", "#sd-skip-start", "#sd-skip-end",
+    "#pl-image-model", "#pl-video-model", "#pl-text-model"]) {
+    const input = $(id);
+    input.addEventListener("change", () => {
+      readPipelineSettings();
+      state.graphDirty = true;
+      paintDirty();
+    });
+  }
 
   $("#tag-refresh").addEventListener("click", loadTags);
   $("#tag-filter").addEventListener("input", () => {

@@ -1,13 +1,18 @@
 """SQLite persistence layer.
 
-The database is the single source of truth: the pipeline, the tag vocabulary,
-media items, detected scenes, captions and jobs all live here. Media itself is
-never copied into the database - only paths are stored.
+The database is the single source of truth: the pipeline graph, the tag
+vocabulary, media items, detected scenes, node outputs and jobs all live here.
+Media itself is never copied into the database - only paths are stored.
+
+``outputs`` is both the result store and the node cache: one row per
+(graph node, subject, node hash). A row that already exists for the current hash
+is what makes a re-run cheap.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Iterable, Iterator, Sequence
@@ -16,9 +21,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from . import defaults
+from .migrate import graph_from_legacy_pipeline, is_legacy
 from .schemas import (
-    Caption,
     Job,
     JobKind,
     JobStatus,
@@ -26,6 +33,9 @@ from .schemas import (
     MediaItem,
     MediaKind,
     MediaStatus,
+    NodeLevel,
+    Output,
+    OutputKind,
     Pipeline,
     Scene,
     SceneDetail,
@@ -37,7 +47,9 @@ from .schemas import (
     TagUpsert,
 )
 
-SCHEMA_VERSION = 1
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -55,6 +67,8 @@ CREATE TABLE IF NOT EXISTS media (
     width INTEGER,
     height INTEGER,
     codec TEXT,
+    title TEXT,
+    description TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     error TEXT,
     created_at TEXT NOT NULL,
@@ -75,23 +89,32 @@ CREATE TABLE IF NOT EXISTS scenes (
 );
 CREATE INDEX IF NOT EXISTS idx_scenes_media ON scenes(media_id, idx);
 
-CREATE TABLE IF NOT EXISTS captions (
+-- One row per (node, subject, hash). Doubles as the node cache: a matching
+-- row means the node does not have to call the model again.
+CREATE TABLE IF NOT EXISTS outputs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
-    step_id TEXT NOT NULL,
-    step_name TEXT,
-    step_hash TEXT NOT NULL,
-    method TEXT NOT NULL,
-    prompt TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    scene_id INTEGER REFERENCES scenes(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    node_name TEXT,
+    node_type TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'caption',
+    node_hash TEXT NOT NULL,
+    prompt TEXT,
     model TEXT,
     text TEXT NOT NULL,
+    data TEXT,
     usage TEXT,
     finish_reason TEXT,
     latency_ms INTEGER,
-    created_at TEXT NOT NULL,
-    UNIQUE(scene_id, step_id, step_hash)
+    created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_captions_scene ON captions(scene_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_outputs_scene
+    ON outputs(scene_id, node_id, node_hash) WHERE scope = 'scene';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_outputs_media
+    ON outputs(media_id, node_id, node_hash) WHERE scope = 'media';
+CREATE INDEX IF NOT EXISTS idx_outputs_scene_media ON outputs(media_id, scope);
 
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -155,6 +178,8 @@ def _row_to_media(row: sqlite3.Row) -> MediaItem:
         codec=row["codec"],
         status=MediaStatus(row["status"]),
         error=row["error"],
+        title=row["title"] if "title" in row.keys() else None,
+        description=row["description"] if "description" in row.keys() else None,
         scene_count=row["scene_count"] if "scene_count" in row.keys() else 0,
         caption_count=row["caption_count"] if "caption_count" in row.keys() else 0,
         created_at=_parse_dt(row["created_at"]),
@@ -175,24 +200,31 @@ def _row_to_scene(row: sqlite3.Row) -> Scene:
     )
 
 
-def _row_to_caption(row: sqlite3.Row) -> Caption:
-    usage = None
-    if row["usage"]:
-        try:
-            usage = json.loads(row["usage"])
-        except json.JSONDecodeError:
-            usage = None
-    return Caption(
+def _loads(text: str | None) -> Any:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _row_to_output(row: sqlite3.Row) -> Output:
+    return Output(
         id=row["id"],
+        scope=NodeLevel(row["scope"]),
+        media_id=row["media_id"],
         scene_id=row["scene_id"],
-        step_id=row["step_id"],
-        step_name=row["step_name"],
-        step_hash=row["step_hash"],
-        method=row["method"],
+        node_id=row["node_id"],
+        node_name=row["node_name"],
+        node_type=row["node_type"],
+        kind=OutputKind(row["kind"]),
+        node_hash=row["node_hash"],
         prompt=row["prompt"],
         model=row["model"],
         text=row["text"],
-        usage=usage,
+        data=_loads(row["data"]),
+        usage=_loads(row["usage"]),
         finish_reason=row["finish_reason"],
         latency_ms=row["latency_ms"],
         created_at=_parse_dt(row["created_at"]),
@@ -294,18 +326,37 @@ class Database:
             return self._conn.execute(sql, tuple(params))
 
     def _migrate(self) -> None:
-        """One-off cleanups for databases created by older versions."""
+        """Rewrite data left behind by older versions.
 
-        if self.get_meta("captions_deduped"):
+        The linear pipeline stored one ``captions`` row per (scene, step); the
+        graph stores every node result in ``outputs`` instead. Old rows are
+        copied over as scene-scope caption outputs so nothing is lost, then the
+        old table is dropped.
+        """
+
+        if self.get_meta("outputs_migrated"):
             return
-        with self.transaction() as conn:
-            # Older versions kept every step-hash variant; keep the newest one
-            # per (scene, step) so displays and exports are unambiguous.
-            conn.execute(
-                "DELETE FROM captions WHERE id NOT IN ("
-                "SELECT MAX(id) FROM captions GROUP BY scene_id, step_id)"
-            )
-        self.set_meta("captions_deduped", "1")
+        tables = {
+            row["name"]
+            for row in self._query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "captions" in tables:
+            with self.transaction() as conn:
+                conn.execute(
+                    "DELETE FROM captions WHERE id NOT IN ("
+                    "SELECT MAX(id) FROM captions GROUP BY scene_id, step_id)"
+                )
+                conn.execute(
+                    "INSERT INTO outputs(scope, media_id, scene_id, node_id, "
+                    "node_name, node_type, kind, node_hash, prompt, model, text, "
+                    "usage, finish_reason, latency_ms, created_at) "
+                    "SELECT 'scene', s.media_id, c.scene_id, c.step_id, "
+                    "c.step_name, c.method, 'caption', c.step_hash, c.prompt, "
+                    "c.model, c.text, c.usage, c.finish_reason, c.latency_ms, "
+                    "c.created_at FROM captions c JOIN scenes s ON s.id = c.scene_id"
+                )
+                conn.execute("DROP TABLE captions")
+        self.set_meta("outputs_migrated", "1")
 
     def _ensure_column(self, table: str, column: str, ddl: str) -> None:
         columns = {row["name"] for row in self._query(f"PRAGMA table_info({table})")}
@@ -319,7 +370,8 @@ class Database:
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
-        self._ensure_column("captions", "finish_reason", "TEXT")
+        self._ensure_column("media", "title", "TEXT")
+        self._ensure_column("media", "description", "TEXT")
         self._ensure_column("jobs", "result", "TEXT")
 
     # -- meta --------------------------------------------------------------
@@ -336,10 +388,31 @@ class Database:
 
     # -- pipeline ----------------------------------------------------------
     def get_pipeline(self) -> Pipeline:
+        """Load the stored graph, upgrading or rescuing it when it does not fit.
+
+        A pipeline stored before the graph existed is converted on first read.
+        Anything else that fails validation is *kept* (the raw JSON stays in
+        ``meta``) and the defaults are returned, so a hand-broken graph never
+        locks the UI out.
+        """
+
         raw = self.get_meta("pipeline")
         if not raw:
             return defaults.default_pipeline()
-        return Pipeline.model_validate_json(raw)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            log.warning("stored pipeline is not JSON; using defaults")
+            return defaults.default_pipeline()
+        if is_legacy(data):
+            pipeline = graph_from_legacy_pipeline(data)
+            self.set_pipeline(pipeline)
+            return pipeline
+        try:
+            return Pipeline.model_validate(data)
+        except ValidationError as exc:
+            log.warning("stored pipeline does not validate (%s); using defaults", exc.error_count())
+            return defaults.default_pipeline()
 
     def set_pipeline(self, pipeline: Pipeline) -> None:
         self.set_meta("pipeline", pipeline.model_dump_json())
@@ -575,8 +648,8 @@ class Database:
         row = self._query_one(
             "SELECT m.*, "
             "(SELECT COUNT(*) FROM scenes s WHERE s.media_id = m.id) AS scene_count, "
-            "(SELECT COUNT(*) FROM scenes s JOIN captions c ON c.scene_id = s.id "
-            " WHERE s.media_id = m.id) AS caption_count "
+            "(SELECT COUNT(*) FROM outputs o WHERE o.media_id = m.id "
+            " AND o.kind = 'caption') AS caption_count "
             "FROM media m WHERE m.id = ?",
             (media_id,),
         )
@@ -621,14 +694,14 @@ class Database:
             clauses.append(scenes if has_scenes else f"NOT {scenes}")
         if has_captions is not None:
             exists = (
-                "EXISTS (SELECT 1 FROM scenes s JOIN captions c ON c.scene_id = s.id "
-                "WHERE s.media_id = m.id)"
+                "EXISTS (SELECT 1 FROM outputs o WHERE o.media_id = m.id "
+                "AND o.kind = 'caption')"
             )
             clauses.append(exists if has_captions else f"NOT {exists}")
         if caption_query:
             clauses.append(
-                "EXISTS (SELECT 1 FROM scenes s JOIN captions c ON c.scene_id = s.id "
-                "WHERE s.media_id = m.id AND c.text LIKE ?)"
+                "EXISTS (SELECT 1 FROM outputs o WHERE o.media_id = m.id "
+                "AND o.kind = 'caption' AND o.text LIKE ?)"
             )
             params.append(f"%{caption_query}%")
         names = [name.strip().lower().replace(" ", "_") for name in (tags or []) if name.strip()]
@@ -665,8 +738,8 @@ class Database:
         sql = (
             "SELECT m.*, "
             "(SELECT COUNT(*) FROM scenes s WHERE s.media_id = m.id) AS scene_count, "
-            "(SELECT COUNT(*) FROM scenes s JOIN captions c ON c.scene_id = s.id "
-            " WHERE s.media_id = m.id) AS caption_count "
+            "(SELECT COUNT(*) FROM outputs o WHERE o.media_id = m.id "
+            " AND o.kind = 'caption') AS caption_count "
             "FROM media m"
         )
         clauses, params = self._media_clauses(
@@ -818,47 +891,65 @@ class Database:
             )
         return int(row["n"]) if row else 0
 
-    # -- captions ----------------------------------------------------------
-    def upsert_caption(
+    # -- outputs -----------------------------------------------------------
+    def upsert_output(
         self,
-        scene_id: int,
         *,
-        step_id: str,
-        step_name: str | None,
-        step_hash: str,
-        method: str,
-        prompt: str,
-        model: str | None,
+        scope: NodeLevel,
+        media_id: int,
+        scene_id: int | None,
+        node_id: str,
+        node_name: str | None,
+        node_type: str,
+        kind: OutputKind,
+        node_hash: str,
         text: str,
+        prompt: str | None = None,
+        model: str | None = None,
+        data: Any | None = None,
         usage: dict[str, Any] | None = None,
         finish_reason: str | None = None,
         latency_ms: int | None = None,
-    ) -> Caption:
+    ) -> Output:
+        """Store a node's result for one subject.
+
+        A node is identified by its id, so a new hash supersedes the previous
+        row: keeping the old one would show a stale caption next to the new one.
+        """
+
+        if scope is NodeLevel.scene and scene_id is None:
+            raise ValueError("scene-scope outputs need a scene_id")
+        subject_sql = (
+            "scene_id = ?" if scope is NodeLevel.scene else "media_id = ? AND scope = 'media'"
+        )
+        subject_id = scene_id if scope is NodeLevel.scene else media_id
         with self.transaction() as conn:
-            # A step is identified by its id; a new step hash means the prompt
-            # or model changed, so the previous result is superseded. Keeping
-            # it around would show stale captions next to the new one.
             conn.execute(
-                "DELETE FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash != ?",
-                (scene_id, step_id, step_hash),
+                f"DELETE FROM outputs WHERE {subject_sql} AND node_id = ? AND node_hash != ?",
+                (subject_id, node_id, node_hash),
             )
             conn.execute(
-                "INSERT INTO captions(scene_id, step_id, step_name, step_hash, method, "
-                "prompt, model, text, usage, finish_reason, latency_ms, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(scene_id, step_id, step_hash) DO UPDATE SET "
-                "text = excluded.text, model = excluded.model, usage = excluded.usage, "
+                "INSERT INTO outputs(scope, media_id, scene_id, node_id, node_name, "
+                "node_type, kind, node_hash, prompt, model, text, data, usage, "
+                "finish_reason, latency_ms, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT DO UPDATE SET text = excluded.text, "
+                "model = excluded.model, data = excluded.data, usage = excluded.usage, "
                 "finish_reason = excluded.finish_reason, "
                 "latency_ms = excluded.latency_ms, created_at = excluded.created_at",
                 (
+                    scope.value,
+                    media_id,
                     scene_id,
-                    step_id,
-                    step_name,
-                    step_hash,
-                    method,
+                    node_id,
+                    node_name,
+                    node_type,
+                    kind.value,
+                    node_hash,
                     prompt,
                     model,
                     text,
+                    json.dumps(data) if data is not None else None,
                     json.dumps(usage) if usage else None,
                     finish_reason,
                     latency_ms,
@@ -866,30 +957,84 @@ class Database:
                 ),
             )
         row = self._query_one(
-            "SELECT * FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash = ?",
-            (scene_id, step_id, step_hash),
+            "SELECT * FROM outputs WHERE scope = ? AND node_id = ? AND node_hash = ? "
+            + ("AND scene_id = ?" if scope is NodeLevel.scene else "AND media_id = ?"),
+            (scope.value, node_id, node_hash, subject_id),
         )
         assert row is not None
-        return _row_to_caption(row)
+        return _row_to_output(row)
 
-    def get_captions(self, scene_id: int) -> list[Caption]:
-        rows = self._query("SELECT * FROM captions WHERE scene_id = ? ORDER BY id", (scene_id,))
-        return [_row_to_caption(row) for row in rows]
+    def get_output(
+        self,
+        *,
+        scope: NodeLevel,
+        media_id: int,
+        scene_id: int | None,
+        node_id: str,
+        node_hash: str,
+    ) -> Output | None:
+        if scope is NodeLevel.scene:
+            row = self._query_one(
+                "SELECT * FROM outputs WHERE scene_id = ? AND node_id = ? AND node_hash = ?",
+                (scene_id, node_id, node_hash),
+            )
+        else:
+            row = self._query_one(
+                "SELECT * FROM outputs WHERE media_id = ? AND scope = 'media' "
+                "AND node_id = ? AND node_hash = ?",
+                (media_id, node_id, node_hash),
+            )
+        return _row_to_output(row) if row else None
 
-    def get_caption(self, scene_id: int, step_id: str, step_hash: str) -> Caption | None:
-        row = self._query_one(
-            "SELECT * FROM captions WHERE scene_id = ? AND step_id = ? AND step_hash = ?",
-            (scene_id, step_id, step_hash),
+    def get_output_by_id(self, output_id: int) -> Output | None:
+        row = self._query_one("SELECT * FROM outputs WHERE id = ?", (output_id,))
+        return _row_to_output(row) if row else None
+
+    def list_outputs(
+        self,
+        *,
+        scene_id: int | None = None,
+        media_id: int | None = None,
+        scope: NodeLevel | None = None,
+        kinds: Sequence[OutputKind] | None = None,
+    ) -> list[Output]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scene_id is not None:
+            clauses.append("scene_id = ?")
+            params.append(scene_id)
+        if media_id is not None:
+            clauses.append("media_id = ?")
+            params.append(media_id)
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope.value)
+        if kinds:
+            placeholders = ",".join("?" for _ in kinds)
+            clauses.append(f"kind IN ({placeholders})")
+            params.extend(kind.value for kind in kinds)
+        sql = "SELECT * FROM outputs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id"
+        return [_row_to_output(row) for row in self._query(sql, params)]
+
+    def set_media_field(self, media_id: int, field: str, value: str) -> None:
+        """Write a projected value (a title, a description) onto the media row."""
+
+        if field not in ("title", "description"):
+            raise ValueError(f"unknown media field {field!r}")
+        self._execute(
+            f"UPDATE media SET {field} = ?, updated_at = ? WHERE id = ?",
+            (value, _now(), media_id),
         )
-        return _row_to_caption(row) if row else None
 
     def count_captions(self, media_id: int | None = None) -> int:
         if media_id is None:
-            row = self._query_one("SELECT COUNT(*) AS n FROM captions")
+            row = self._query_one("SELECT COUNT(*) AS n FROM outputs WHERE kind = 'caption'")
         else:
             row = self._query_one(
-                "SELECT COUNT(*) AS n FROM captions c JOIN scenes s ON s.id = c.scene_id "
-                "WHERE s.media_id = ?",
+                "SELECT COUNT(*) AS n FROM outputs WHERE kind = 'caption' AND media_id = ?",
                 (media_id,),
             )
         return int(row["n"]) if row else 0
@@ -902,14 +1047,18 @@ class Database:
         scenes = [
             SceneDetail(
                 **_row_to_scene(row).model_dump(),
-                captions=self.get_captions(row["id"]),
+                outputs=self.list_outputs(scene_id=row["id"], scope=NodeLevel.scene),
                 tags=self.get_scene_tags(row["id"]),
             )
             for row in self._query(
                 "SELECT * FROM scenes WHERE media_id = ? ORDER BY idx", (media_id,)
             )
         ]
-        return MediaDetail(**item.model_dump(), scenes=scenes)
+        return MediaDetail(
+            **item.model_dump(),
+            scenes=scenes,
+            outputs=self.list_outputs(media_id=media_id, scope=NodeLevel.media),
+        )
 
     # -- jobs --------------------------------------------------------------
     def create_job(self, kind: JobKind, params: dict[str, Any]) -> Job:
@@ -1060,7 +1209,7 @@ class Database:
             media_done=scalar("SELECT COUNT(*) AS n FROM media WHERE status = 'done'"),
             media_error=scalar("SELECT COUNT(*) AS n FROM media WHERE status = 'error'"),
             scenes=scalar("SELECT COUNT(*) AS n FROM scenes"),
-            captions=scalar("SELECT COUNT(*) AS n FROM captions"),
+            captions=scalar("SELECT COUNT(*) AS n FROM outputs WHERE kind = 'caption'"),
             tags=scalar("SELECT COUNT(*) AS n FROM tags"),
             scene_tags=scalar("SELECT COUNT(*) AS n FROM scene_tags"),
         )
@@ -1083,16 +1232,18 @@ class Database:
                 "SELECT * FROM scenes WHERE media_id = ? ORDER BY idx", (media_id,)
             ):
                 scene_id = int(scene_row["id"])
-                captions = [
+                outputs = [
                     {
-                        "step_id": row["step_id"],
-                        "method": row["method"],
+                        "node_id": row["node_id"],
+                        "node_type": row["node_type"],
+                        "kind": row["kind"],
                         "text": row["text"],
                         "model": row["model"],
                         "finish_reason": row["finish_reason"],
                     }
                     for row in self._query(
-                        "SELECT * FROM captions WHERE scene_id = ? ORDER BY id",
+                        "SELECT * FROM outputs WHERE scene_id = ? "
+                        "AND kind IN ('caption', 'tags') ORDER BY id",
                         (scene_id,),
                     )
                 ]
@@ -1110,10 +1261,25 @@ class Database:
                         "start": scene_row["start"],
                         "end": scene_row["end"],
                         "duration": round(scene_row["end"] - scene_row["start"], 3),
-                        "captions": captions,
+                        "outputs": outputs,
                         "tags": tags,
                     }
                 )
+            media_outputs = [
+                {
+                    "node_id": row["node_id"],
+                    "node_type": row["node_type"],
+                    "kind": row["kind"],
+                    "text": row["text"],
+                    "model": row["model"],
+                    "finish_reason": row["finish_reason"],
+                }
+                for row in self._query(
+                    "SELECT * FROM outputs WHERE media_id = ? AND scope = 'media' "
+                    "AND kind != 'value' ORDER BY id",
+                    (media_id,),
+                )
+            ]
             yield {
                 "media_id": media_id,
                 "path": media_row["path"],
@@ -1121,6 +1287,8 @@ class Database:
                 "duration": media_row["duration"],
                 "width": media_row["width"],
                 "height": media_row["height"],
+                "title": media_row["title"],
+                "outputs": media_outputs,
                 "scenes": scenes,
             }
 

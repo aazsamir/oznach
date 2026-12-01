@@ -783,3 +783,13 @@ def test_export_schema(client: TestClient):
     schema = response.json()
     assert schema["title"] == "ExportRow"
     assert "scenes" in schema["properties"]
+
+
+def test_pipeline_levels_endpoint(client: TestClient):
+    response = client.get("/api/pipeline/levels")
+    assert response.status_code == 200
+    levels = response.json()
+    # The default graph: literals per run, the caption node per scene.
+    assert levels["prompt_describe"] == "run"
+    assert levels["describe"] == "scene"
+    assert levels["media_captions"] == "media"

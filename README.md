@@ -190,10 +190,22 @@ broadcast, so a per-media prompt can feed a per-scene node.
 ### Outputs and caching
 
 `outputs` holds one row per (node, subject, node hash) and doubles as the node
-cache: a run that hits the cache makes no request. Scene-level rows are the
-captions shown per scene; media-level rows (a title, a whole-video tag block)
-show up in the media header, and `store_field` also copies its value into the
-media row so the list, the export and search can use it.
+cache: a run that hits the cache makes no request.
+
+**Every model node saves its own result** — a caption node writes one row per
+scene, a media-level `prompt` node one row per media item. There is no "store"
+node in the middle: the row *is* the result and the cache. The two sinks exist
+only for data that has to live somewhere else:
+
+| node | why |
+| --- | --- |
+| `store_tags` | tags must be joinable (`WHERE tag = 'bedroom'`, tag filters, tag export), so they are mirrored into the `scene_tags` table; a JSON list inside an `outputs` row cannot be indexed |
+| `store_field` | copies a media-level value into `media.title` / `media.description` so the dashboard list, the media page, search, sorting and the export read a column |
+
+Scene-scope rows are the captions shown per scene; media-scope rows show under
+"Per-media results" on the media page, and the projected `title` becomes the
+page heading (the file name stays as a subtitle) and the bold line in the
+dashboard list.
 
 A node's hash covers its own config, the resolved model, the pipeline-wide
 system prompt/prefix, the hashes of its inputs and the rendered text — so
@@ -334,6 +346,7 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
 | GET/PUT | `/api/pipeline` | read / replace the graph (invalid wiring → 422) |
 | POST | `/api/pipeline/reset` | restore defaults |
 | GET | `/api/pipeline/node-types` | node palette for the editor: ports, levels, widgets |
+| GET | `/api/pipeline/levels` | resolved level of each node (run / media / scene) |
 | GET | `/api/pipeline/schema` | JSON schema of the graph document |
 | GET | `/api/tags` | list tags |
 | GET | `/api/tags/{id}` | read one tag |

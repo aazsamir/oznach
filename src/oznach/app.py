@@ -293,6 +293,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def pipeline_schema() -> dict[str, Any]:
         return Pipeline.model_json_schema()
 
+    @app.get("/api/pipeline/levels")
+    def pipeline_levels(state: AppState = Depends(get_state)) -> dict[str, str]:
+        """Resolved level of every node, so the editor can label them.
+
+        The level is derived from the wiring on the server; the UI only displays
+        it (per run / per media item / per scene) and never recomputes it.
+        """
+
+        return {node_id: level.value for node_id, level in state.db.get_pipeline().levels().items()}
+
     @app.get("/api/pipeline/node-types")
     def node_types() -> dict[str, Any]:
         """Everything the editor needs to draw a node and its side panel.

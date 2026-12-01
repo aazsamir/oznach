@@ -666,7 +666,11 @@ textarea {
 
 #pipeline-save.dirty { box-shadow: 0 0 0 2px var(--warn); }
 
-.media-title { display: flex; gap: 8px; align-items: baseline; }
+.media-path { margin: 4px 0 10px; word-break: break-all; }
+.media-description { margin: 0 0 14px; max-width: 90ch; }
+.media-row .media-title-line { font-weight: 600; }
+.media-row .path.with-title { color: var(--muted); font-size: 12px; }
+.media-row .info { min-width: 0; }
 .media-outputs { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .media-outputs h4 { margin: 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
 #pipeline-json { width: 100%; min-height: 50vh; font-family: var(--mono); font-size: 12px; }

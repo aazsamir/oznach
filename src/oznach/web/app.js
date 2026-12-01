@@ -290,7 +290,8 @@ function mediaRow(item) {
     el(
       "div",
       { class: "info" },
-      el("div", { class: "path" }, item.path),
+      item.title ? el("div", { class: "media-title-line" }, item.title) : null,
+      el("div", { class: `path${item.title ? " with-title" : ""}` }, item.path),
       el(
         "div",
         { class: "meta" },
@@ -840,7 +841,9 @@ async function openMedia(id) {
     return;
   }
   state.detail = detail;
-  $("#media-title").textContent = detail.path.split("/").pop();
+  // The projected title (when a media-level node wrote one) is the useful name;
+  // the file name stays visible as a subtitle.
+  $("#media-title").textContent = detail.title || detail.path.split("/").pop();
   const container = $("#media-detail");
   const children = [];
   children.push(
@@ -853,18 +856,9 @@ async function openMedia(id) {
       el("a", { class: "button", href: `/api/media/${detail.id}/file`, target: "_blank" }, "Open file")
     )
   );
-  if (detail.title) {
-    children.push(
-      el(
-        "div",
-        { class: "media-title" },
-        el("span", { class: "hint" }, "title"),
-        el("strong", {}, detail.title)
-      )
-    );
-  }
+  children.push(el("div", { class: "media-path hint" }, detail.path));
   if (detail.description) {
-    children.push(el("p", { class: "hint" }, detail.description));
+    children.push(el("p", { class: "media-description" }, detail.description));
   }
   if ((detail.outputs || []).length) {
     children.push(
@@ -1062,6 +1056,8 @@ function registerNodeClasses() {
       this.bgcolor = group.bgcolor;
       this.previewText = "";
       this.ozEnabled = true;
+      //: "caption" / "tags" nodes persist their result; "value" ones do not.
+      this.ozStored = spec.output_kind && spec.output_kind !== "value";
     }
     OzNode.title = spec.label;
     OzNode.prototype.onConnectionsChange = function onConnectionsChange() {
@@ -1084,6 +1080,33 @@ function registerNodeClasses() {
         y += 12;
       }
       ctx.restore();
+    };
+    OzNode.prototype.onDrawForeground = function drawNode(ctx) {
+      if (this.flags?.collapsed) return;
+      const slots = Math.max((this.inputs || []).length, (this.outputs || []).length);
+      const top = previewTop(slots);
+      if (this.previewText) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(4, top - 11, this.size[0] - 8, this.size[1] - top + 8);
+        ctx.clip();
+        ctx.font = "11px monospace";
+        ctx.fillStyle = this.ozEnabled === false ? "rgba(255,255,255,0.35)" : "rgba(255,255,255,0.72)";
+        let y = top;
+        for (const line of String(this.previewText).split("\n")) {
+          ctx.fillText(line, 10, y);
+          y += 12;
+        }
+        ctx.restore();
+      }
+      if (this.ozStored) {
+        // Captions need no sink node: say so right on the node.
+        ctx.save();
+        ctx.font = "600 10px system-ui, sans-serif";
+        ctx.fillStyle = "rgba(126, 230, 178, 0.95)";
+        ctx.fillText(`⤓ saved per ${this.ozLevel || "node"}`, 10, this.size[1] - 5);
+        ctx.restore();
+      }
     };
     LiteGraph.registerNodeType(`oznach/${spec.type}`, OzNode);
     state.nodeClasses[spec.type] = OzNode;
@@ -1146,9 +1169,13 @@ function refreshPreviews() {
     lgNode.previewText = text ? wrapPreview(text) : "";
     const slots = Math.max((spec.inputs || []).length, (spec.outputs || []).length);
     const lines = lgNode.previewText ? lgNode.previewText.split("\n").length : 0;
-    lgNode.size[1] = Math.max(62, previewTop(slots) + lines * 12 + 6);
+    lgNode.size[1] = Math.max(
+      62,
+      previewTop(slots) + lines * 12 + (spec.output_kind !== "value" ? 16 : 6)
+    );
     lgNode.title = draft.name || spec.label;
     lgNode.ozEnabled = draft.enabled !== false;
+    lgNode.ozLevel = state.nodeLevels?.get(draft.id) || "";
     if (draft.enabled === false) {
       lgNode.title_color = "#8a8f9c";
     } else {
@@ -1158,7 +1185,7 @@ function refreshPreviews() {
   }
 }
 
-function fitGraphView(scaleLimit = 0.45) {
+function fitGraphView(scaleLimit = 0.62) {
   const nodes = state.lgGraph?._nodes || [];
   const canvas = $("#graph");
   if (!nodes.length || !canvas) return;
@@ -1173,14 +1200,19 @@ function fitGraphView(scaleLimit = 0.45) {
     maxY = Math.max(maxY, node.pos[1] + node.size[1]);
   }
   const pad = 30;
-  const scale = Math.max(
-    scaleLimit,
-    Math.min(1, (canvas.width - pad * 2) / Math.max(1, maxX - minX), (canvas.height - pad * 2) / Math.max(1, maxY - minY))
+  const fit = Math.min(
+    1,
+    (canvas.width - pad * 2) / Math.max(1, maxX - minX),
+    (canvas.height - pad * 2) / Math.max(1, maxY - minY)
   );
+  // Zooming below this makes the previews and the "saved" footer unreadable;
+  // panning beats illegible.
+  const scale = Math.max(scaleLimit, fit);
   const ds = state.lgCanvas.ds;
   ds.scale = scale;
-  ds.offset[0] = pad / scale - minX;
-  ds.offset[1] = pad / scale - minY;
+  // Centre on the content when it does not fit at the readable scale.
+  ds.offset[0] = (canvas.width / scale - (maxX - minX)) / 2 - minX;
+  ds.offset[1] = (canvas.height / scale - (maxY - minY)) / 2 - minY;
   state.lgCanvas.setDirty(true, true);
 }
 
@@ -1463,6 +1495,21 @@ function renderSidePanel(nodeId) {
     portSummary(spec, draft),
   ];
   if (spec.description) parts.push(el("p", { class: "hint" }, spec.description));
+  const level = state.nodeLevels?.get(draft.id);
+  if (spec.output_kind && spec.output_kind !== "value") {
+    parts.push(
+      el(
+        "p",
+        { class: "hint stored-hint" },
+        `Result is saved: one ${spec.output_kind} row per ${level || "subject"}, and reused ` +
+          "from the cache until something upstream changes."
+      )
+    );
+  } else if (spec.output_kind === "value") {
+    parts.push(
+      el("p", { class: "hint" }, "Result is transient: it only feeds downstream nodes.")
+    );
+  }
   for (const widget of spec.widgets || []) {
     parts.push(
       labelled(
@@ -1596,10 +1643,19 @@ async function loadNodeTypes() {
   );
 }
 
+async function loadNodeLevels() {
+  try {
+    const levels = await api("/api/pipeline/levels");
+    state.nodeLevels = new Map(Object.entries(levels));
+  } catch {
+    state.nodeLevels = new Map();
+  }
+}
+
 async function loadPipeline() {
   try {
     await loadNodeTypes();
-    const pipeline = await api("/api/pipeline");
+    const [pipeline] = await Promise.all([api("/api/pipeline"), loadNodeLevels()]);
     state.pipeline = pipeline;
     renderPipelineEditor(pipeline);
     $("#pipeline-output").textContent = "";
@@ -1666,6 +1722,7 @@ async function savePipeline() {
   try {
     const saved = await api("/api/pipeline", { method: "PUT", body: JSON.stringify(payload) });
     state.pipeline = saved;
+    await loadNodeLevels();
     renderPipelineEditor(saved);
     if ($("#pipeline-raw-toggle").checked) {
       $("#pipeline-json").value = JSON.stringify(saved, null, 2);

@@ -877,7 +877,9 @@ def test_plan_units_counts_scene_fan_out():
         3 if levels[node.id] is NodeLevel.scene else 1 for node in pipeline.enabled_nodes
     )
     assert plan_units(pipeline, scenes) == expected  # type: ignore[arg-type]
-    assert plan_units(pipeline, scenes, RunOptions(node_ids=["title"])) == 1  # type: ignore[arg-type]
+    # the targeted node plus every input it reads: title, tpl, block,
+    # 3 scenes * describe, prompt
+    assert plan_units(pipeline, scenes, RunOptions(node_ids=["title"])) == 7  # type: ignore[arg-type]
 
 
 def test_reply_prefix_can_be_disabled_per_node(tmp_path: Path):
@@ -914,4 +916,72 @@ def test_plan_units_can_ignore_the_media_branch():
     # whole graph: prompt + 2 scenes * describe + block + title
     assert everything == 1 + 2 + 1 + 1
     # one scene: `describe` plus the literal it reads, nothing media-level
-    assert single == 1 + 1
+    assert single == 2
+
+
+@requires_ffmpeg
+async def test_targeted_force_reruns_only_the_named_node(tmp_path: Path, image_file: Path):
+    """Refreshing a title must not re-caption the scenes it reads."""
+
+    settings = _settings(tmp_path)
+    db = _db(settings)
+    client = RouterClient([("Write a title", "first title")])
+    runner = GraphRunner(db, settings, client=client)
+    db.set_pipeline(
+        Pipeline(
+            nodes=[
+                LiteralNode(id="caption_prompt", text="describe"),
+                ImageNode(id="describe"),
+                CombineNode(id="block"),
+                TemplateNode(id="title_prompt", template="Write a title:\n{a}"),
+                PromptNode(id="title"),
+            ],
+            edges=[
+                E("caption_prompt", "describe"),
+                E("describe", "block", to_port="items"),
+                E("block", "title_prompt", to_port="a"),
+                E("title_prompt", "title"),
+            ],
+        )
+    )
+    item = runner.ingest([image_file])[0]
+    await runner.run_media(item.id)
+    assert [call["prompt"] for call in client.calls] == [
+        "describe",
+        "Write a title:\nScene 1 (0.0s-0.0s):\na detailed caption",
+    ]
+
+    # Only the title is asked for: the caption comes from the cache, the title
+    # from the model again.
+    client.rules = [("Write a title", "second title")]
+    client.calls.clear()
+    await runner.run_media(
+        item.id, options=RunOptions(node_ids=["title"], force=True), prepare=False
+    )
+    assert len(client.calls) == 1
+    assert client.calls[0]["prompt"].startswith("Write a title:")
+    outputs = db.list_outputs(media_id=item.id, scope=NodeLevel.media)
+    assert [o.text for o in outputs if o.node_id == "title"] == ["second title"]
+
+
+def test_plan_units_counts_inputs_of_a_targeted_run():
+    """A targeted refresh still evaluates its inputs, so they are part of `total`."""
+
+    pipeline = Pipeline(
+        nodes=[
+            LiteralNode(id="prompt", text="x"),
+            ImageNode(id="describe"),
+            CombineNode(id="block"),
+            PromptNode(id="title"),
+            PromptNode(id="unrelated"),
+        ],
+        edges=[
+            E("prompt", "describe"),
+            E("describe", "block", to_port="items"),
+            E("block", "title", to_port="prompt"),
+        ],
+    )
+    scenes = [type("S", (), {"id": 1})()]  # type: ignore[misc]
+    # title + title_prompt? none here: title <- block <- describe <- prompt
+    total = plan_units(pipeline, scenes, RunOptions(node_ids=["title"]))  # type: ignore[arg-type]
+    assert total == 4  # title, block, describe, prompt — not `unrelated`

@@ -556,8 +556,20 @@ function renderSceneTags(box, scene) {
   );
 }
 
-function outputCard(output) {
+function outputCard(output, { onRerun = null } = {}) {
   const head = el("div", { class: "step" }, output.node_name || output.node_id);
+  if (onRerun) {
+    const rerun = el(
+      "button",
+      {
+        class: "ghost tiny",
+        title: `re-run just ${output.node_id} (its inputs are reused from the cache)`,
+        onclick: () => onRerun(output.node_id),
+      },
+      "↻"
+    );
+    head.append(rerun);
+  }
   if (output.finish_reason === "length") {
     head.append(
       el(
@@ -725,6 +737,13 @@ function scheduleHeadRefresh() {
   }, 400);
 }
 
+//: Re-run a single media-level node (a title, a description). Its inputs come
+//: from the cache, so only that node talks to the model.
+function regenerateNode(nodeId) {
+  if (!state.detail || state.captionWatch) return;
+  startMediaCaption(state.detail.id, { nodeIds: [nodeId], label: `re-running ${nodeId}…` });
+}
+
 async function refreshSceneCards() {
   const mediaId = state.detail?.id;
   if (!mediaId) return;
@@ -750,18 +769,18 @@ async function refreshSceneCards() {
   }
 }
 
-async function startMediaCaption(mediaId) {
+async function startMediaCaption(mediaId, { nodeIds = null, label = null } = {}) {
   if (state.captionWatch) return;
   const button = $("#media-recaption");
   button.disabled = true;
-  button.textContent = "queuing…";
+  button.textContent = label || "queuing…";
   paintMediaCaption({ status: "queued", total: 0, done: 0, failed: 0 });
   try {
     const job = await api(`/api/media/${mediaId}/caption`, {
       method: "POST",
-      body: JSON.stringify({ force: true }),
+      body: JSON.stringify({ force: true, node_ids: nodeIds }),
     });
-    button.textContent = "captioning…";
+    button.textContent = nodeIds ? "re-running…" : "captioning…";
     paintMediaCaption(job);
     const stop = $("#media-caption-stop");
     if (stop) {
@@ -776,7 +795,7 @@ async function startMediaCaption(mediaId) {
     });
     await refreshSceneCards();
     if (finished.status === "done") {
-      toast("all scenes re-captioned", "ok");
+      toast(nodeIds ? `${nodeIds.join(", ")} regenerated` : "every node re-ran", "ok");
     } else if (finished.status === "cancelled") {
       toast("caption job stopped", "info");
     } else {
@@ -876,7 +895,7 @@ function renderMediaHead(detail) {
         "div",
         { class: "media-outputs" },
         el("h4", {}, "Per-media results"),
-        ...outputs.map(outputCard)
+        ...outputs.map((output) => outputCard(output, { onRerun: regenerateNode }))
       )
     );
   }

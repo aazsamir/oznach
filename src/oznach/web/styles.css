@@ -218,7 +218,16 @@ textarea {
   to { margin-left: 100%; }
 }
 .caption { border-left: 2px solid var(--accent); padding-left: 10px; }
-.caption .step { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+.caption .step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+}
+button.tiny { padding: 0 6px; font-size: 12px; line-height: 18px; text-transform: none; }
 .caption .text { white-space: pre-wrap; }
 
 .tag-list { display: flex; flex-direction: column; gap: 14px; max-height: 520px; overflow: auto; }

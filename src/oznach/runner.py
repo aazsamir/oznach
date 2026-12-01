@@ -245,38 +245,37 @@ def plan_units(
     """How many node evaluations a run over ``scenes`` will attempt.
 
     Used to set a job's ``total`` before a step runs, so progress bars move from
-    the first request instead of jumping at the end. ``scene_only`` mirrors a
-    single-scene run: the media-level branch is skipped there, while the
-    run-level nodes the scene nodes read are still evaluated (once).
+    the first request instead of jumping at the end. The total follows what the
+    executor actually does: the selected nodes *and* everything they read (a
+    targeted refresh still evaluates its inputs, cached or not); ``scene_only``
+    mirrors a single-scene run, which leaves the media-level branch alone.
     """
 
     options = options or RunOptions()
     levels = pipeline.levels()
-    wanted = [
-        node
+    selected = {
+        node.id
         for node in pipeline.enabled_nodes
         if options.node_ids is None or node.id in options.node_ids
-    ]
-    if not scene_only:
-        return sum(
-            len(scenes) if levels[node.id] is NodeLevel.scene else 1 for node in wanted
-        )
-
-    scene_nodes = [node for node in wanted if levels[node.id] is NodeLevel.scene]
-    total = len(scene_nodes) * len(scenes)
-    # Everything upstream of a scene node is evaluated too (run-level sources).
-    upstream: set[str] = set()
-    pending = [node.id for node in scene_nodes]
+    }
+    if scene_only:
+        # Start from the scene-level nodes only: their media-level siblings are
+        # not part of a single-scene run, and neither are their inputs.
+        selected = {node_id for node_id in selected if levels[node_id] is NodeLevel.scene}
+    # Inputs are evaluated too, so they belong in the total.
+    closure = set(selected)
+    pending = list(selected)
     while pending:
         for edge in pipeline.edges_to(pending.pop()):
-            if edge.source not in upstream:
-                upstream.add(edge.source)
+            if edge.source not in closure:
+                closure.add(edge.source)
                 pending.append(edge.source)
-    total += sum(
-        1
-        for node in wanted
-        if node.id in upstream and levels[node.id] is not NodeLevel.scene
-    )
+
+    total = 0
+    for node in pipeline.enabled_nodes:
+        if node.id not in closure:
+            continue
+        total += len(scenes) if levels[node.id] is NodeLevel.scene else 1
     return total
 
 
@@ -788,6 +787,16 @@ class _MediaRun:
     def _wanted_node(self, node: GraphNode) -> bool:
         return self._wanted is None or node.id in self._wanted
 
+    def _forced(self, node: GraphNode) -> bool:
+        """Re-run this node even if it is cached.
+
+        ``--force`` re-runs everything, but when the run targets specific nodes
+        it only applies to those: refreshing a title must not pay for the four
+        captions it reads (they come from the cache unless one is missing).
+        """
+
+        return self.options.force and self._wanted_node(node)
+
     def _record_error(self, node: GraphNode, scene: Scene | None, message: str) -> None:
         text = f"{node.id}: {message}"
         self.stats.failed += 1
@@ -1027,7 +1036,7 @@ class _MediaRun:
 
         model = self.runner.resolve_model(self.pipeline, node)
         key = self._cache_key(node, [f"prompt:{prompt_value.hash}"], prompt)
-        cached = None if self.options.force else self._cached(node, scene, key)
+        cached = None if self._forced(node) else self._cached(node, scene, key)
         if cached is not None:
             self._record_done(node, scene, cached=True)
             return cached
@@ -1160,7 +1169,7 @@ class _MediaRun:
 
         model = self.runner.resolve_model(self.pipeline, node)
         key = self._cache_key(node, [f"prompt:{prompt_value.hash}"], prompt)
-        cached = None if self.options.force else self._cached(node, scene, key)
+        cached = None if self._forced(node) else self._cached(node, scene, key)
         if cached is not None:
             self._record_done(node, scene, cached=True)
             return cached

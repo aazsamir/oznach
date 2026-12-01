@@ -381,6 +381,21 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
 | GET | `/api/media/{id}/thumbnail` | first keyframe / original image |
 | GET | `/api/scenes/{id}` | one scene with its `outputs` and `tags` |
 
+### Re-running a single node
+
+A run can be narrowed to specific nodes with `node_ids` (CLI: `--nodes`). Only
+those nodes ignore the cache — their inputs are read from it, so refreshing a
+title costs one request, not the four captions under it:
+
+```bash
+curl -sX POST localhost:8731/api/media/11/caption -H 'content-type: application/json' \
+  -d '{"node_ids": ["title", "description"], "force": true}'
+oznach run --media-ids 11 --nodes title,description --force
+```
+
+The media page puts that behind the ↻ next to each card under *Per-media
+results*.
+
 ### Removing media from the library
 
 Media is only ever referenced by path, so deleting means *forgetting*: the

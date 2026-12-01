@@ -106,6 +106,13 @@
           <button id="bulk-missing">Caption media without captions</button>
           <button id="bulk-all">Re-caption everything</button>
         </div>
+        <div class="row bulk-bar">
+          <span class="hint">library</span>
+          <button id="bulk-delete" class="danger" disabled
+                  title="removes the database rows and cached frames; the files on disk are untouched">
+            Remove selected from library
+          </button>
+        </div>
         <div class="row" id="bulk-progress" hidden>
           <div class="progress"><span></span></div>
           <span class="scene-progress-label" id="bulk-progress-label"></span>
@@ -267,6 +274,10 @@
             <button id="media-prepare">Re-detect scenes</button>
             <button id="media-recaption" title="runs every node for this media item, including the per-media branch (title, description, whole-video tags)">Re-run whole media</button>
             <button id="media-caption-stop" class="danger" hidden>Stop</button>
+            <button id="media-delete" class="danger"
+                    title="removes the database rows and cached frames; the file on disk is untouched">
+              Remove from library
+            </button>
           </div>
         </div>
         <div class="row" id="media-caption-progress" hidden>

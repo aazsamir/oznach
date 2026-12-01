@@ -248,7 +248,9 @@ function paintSelection() {
   const label = $("#media-selection");
   const button = $("#bulk-recaption");
   const prepare = $("#bulk-prepare-selected");
+  const remove = $("#bulk-delete");
   const count = state.selected.size;
+  if (remove) remove.disabled = count === 0 || Boolean(state.bulkJob);
   if (label) label.textContent = count ? `${count} selected` : "none selected";
   if (button) {
     button.disabled = count === 0 || Boolean(state.bulkJob);
@@ -2180,6 +2182,43 @@ function bind() {
   });
   $("#media-recaption").addEventListener("click", () => {
     if (state.detail) startMediaCaption(state.detail.id);
+  });
+  $("#media-delete").addEventListener("click", async () => {
+    if (!state.detail) return;
+    const confirmed = confirm(
+      `Remove media ${state.detail.id} from the library?\n\n` +
+        "Captions, tags and cached frames are deleted. The file on disk is not touched."
+    );
+    if (!confirmed) return;
+    try {
+      await api(`/api/media/${state.detail.id}`, { method: "DELETE" });
+      toast("removed from the library", "ok");
+      location.hash = "#/dashboard";
+    } catch (error) {
+      toast(`error: ${error.message}`, "bad");
+    }
+  });
+  $("#bulk-delete").addEventListener("click", async () => {
+    const ids = [...state.selected];
+    if (!ids.length) return;
+    const confirmed = confirm(
+      `Remove ${ids.length} media item(s) from the library?\n\n` +
+        "Captions, tags and cached frames are deleted. The files on disk are not touched."
+    );
+    if (!confirmed) return;
+    try {
+      await api("/api/media/delete", {
+        method: "POST",
+        body: JSON.stringify({ media_ids: ids }),
+      });
+      state.selected.clear();
+      paintSelection();
+      toast(`removed ${ids.length} from the library`, "ok");
+      loadMedia();
+      loadStats();
+    } catch (error) {
+      toast(`error: ${error.message}`, "bad");
+    }
   });
   $("#media-caption-stop").addEventListener("click", async (event) => {
     const watch = state.captionWatch;

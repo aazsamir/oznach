@@ -793,3 +793,45 @@ def test_pipeline_levels_endpoint(client: TestClient):
     assert levels["prompt_describe"] == "run"
     assert levels["describe"] == "scene"
     assert levels["media_captions"] == "media"
+
+
+@requires_ffmpeg
+def test_delete_media_keeps_the_file_on_disk(client: TestClient, image_file: Path):
+    """Deleting from the library removes rows and cached frames, never the file."""
+
+    media_id = client.post("/api/media/ingest", json={"paths": [str(image_file)]}).json()[0]["id"]
+    client.post(f"/api/media/{media_id}/prepare")
+    assert client.get(f"/api/media/{media_id}").json()["scene_count"] == 1
+
+    response = client.delete(f"/api/media/{media_id}")
+    assert response.status_code == 200
+    assert response.json()["deleted"] is True
+    assert client.get(f"/api/media/{media_id}").status_code == 404
+    assert client.get("/api/media").json() == []
+    # The source file is untouched.
+    assert image_file.exists() and image_file.stat().st_size > 0
+    # Re-ingesting the same path brings it back, without captions.
+    again = client.post("/api/media/ingest", json={"paths": [str(image_file)]}).json()[0]
+    assert again["id"] != media_id
+    assert again["caption_count"] == 0
+
+
+@requires_ffmpeg
+def test_bulk_delete_media(client: TestClient, image_file: Path, tmp_path: Path):
+    second = tmp_path / "second.png"
+    second.write_bytes(image_file.read_bytes())
+    ids = [
+        item["id"]
+        for item in client.post(
+            "/api/media/ingest", json={"paths": [str(image_file), str(second)]}
+        ).json()
+    ]
+    response = client.post("/api/media/delete", json={"media_ids": ids})
+    assert response.status_code == 200
+    assert response.json()["deleted"] == 2
+    assert client.get("/api/media").json() == []
+    assert image_file.exists() and second.exists()
+
+    assert client.post("/api/media/delete", json={"media_ids": []}).status_code == 422
+    assert client.post("/api/media/delete", json={"media_ids": [999]}).status_code == 404
+    assert client.post("/api/media/delete", json={}).status_code == 422

@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import secrets
+import shutil
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -96,6 +97,24 @@ class RecaptionRequest(BaseModel):
     media_ids: list[int] | None = None
     force: bool = True
     node_ids: list[str] | None = None
+
+
+class DeleteRequest(BaseModel):
+    """Media ids to forget (files on disk are never touched)."""
+
+    media_ids: list[int] = Field(min_length=1)
+
+
+def _drop_artifacts(settings: Settings, media_id: int) -> int:
+    """Remove the derived files (keyframes, frames, resized images) of a media."""
+
+    removed = 0
+    for subdir in ("keyframes", "frames", "images"):
+        target = settings.artifacts_dir / subdir / str(media_id)
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 class AppState:
@@ -557,10 +576,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return detail
 
     @app.delete("/api/media/{media_id}")
-    def delete_media(media_id: int, state: AppState = Depends(get_state)) -> dict[str, bool]:
-        if not state.db.delete_media(media_id):
+    def delete_media(media_id: int, state: AppState = Depends(get_state)) -> dict[str, Any]:
+        """Forget a media item: database rows and cached frames, never the file.
+
+        The original file is only referenced, never copied, so it stays exactly
+        where it is — re-ingesting the path brings the item back (with no
+        captions).
+        """
+
+        if state.db.get_media(media_id) is None:
             raise HTTPException(status_code=404, detail="media not found")
-        return {"deleted": True}
+        state.db.delete_media(media_id)
+        removed = _drop_artifacts(state.settings, media_id)
+        return {"deleted": True, "artifacts_removed": removed}
+
+    @app.post("/api/media/delete")
+    def delete_media_bulk(
+        body: DeleteRequest, state: AppState = Depends(get_state)
+    ) -> dict[str, Any]:
+        """Forget several media items at once (the files are left alone)."""
+
+        ids = list(dict.fromkeys(body.media_ids))
+        if not ids:
+            raise HTTPException(status_code=422, detail="media_ids is required")
+        missing = [media_id for media_id in ids if state.db.get_media(media_id) is None]
+        if missing:
+            raise HTTPException(status_code=404, detail=f"media not found: {missing[:5]}")
+        for media_id in ids:
+            state.db.delete_media(media_id)
+            _drop_artifacts(state.settings, media_id)
+        return {"deleted": len(ids), "media_ids": ids}
 
     @app.post("/api/media/{media_id}/prepare", response_model=MediaItem)
     async def prepare_media(

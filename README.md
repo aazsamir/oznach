@@ -376,8 +376,19 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
 | GET | `/api/jobs/events/stream` | SSE progress events |
 | GET | `/api/export?format=jsonl\|json` | export dataset |
 | GET | `/api/export/schema` | JSON schema for export rows |
+| DELETE | `/api/media/{id}` | forget a media item (rows + cached frames; the file is untouched) |
+| POST | `/api/media/delete` | forget several: `{"media_ids": [1, 2]}` |
 | GET | `/api/media/{id}/thumbnail` | first keyframe / original image |
 | GET | `/api/scenes/{id}` | one scene with its `outputs` and `tags` |
+
+### Removing media from the library
+
+Media is only ever referenced by path, so deleting means *forgetting*: the
+database rows (media, scenes, outputs, tags), the cached keyframes/frames and
+the resized stills go, the file on disk stays where it is. Re-ingesting the same
+path brings the item back — with no captions. The web UI exposes it as
+*Remove from library* on the media page and on the dashboard selection; the CLI
+has `oznach media delete <id>`.
 
 ### Bad files
 

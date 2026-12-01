@@ -31,6 +31,7 @@ from oznach.schemas import (
     OutputKind,
     Pipeline,
     PromptNode,
+    SceneDetection,
     SceneStatus,
     StoreFieldNode,
     StoreTagsNode,
@@ -458,6 +459,8 @@ async def test_media_level_tags_apply_to_every_scene(tmp_path: Path, video_file:
     runner = GraphRunner(db, settings, client=client)
     db.set_pipeline(
         Pipeline(
+            # several scenes out of a 3s clip: adaptive merging would fold them
+            scene_detection=SceneDetection(threshold=0.1, min_scene_seconds=0.2, adaptive=False),
             nodes=[
                 LiteralNode(id="caption_prompt", text="describe"),
                 ImageNode(id="describe"),
@@ -591,7 +594,11 @@ async def test_run_scene_touches_one_scene(tmp_path: Path, video_file: Path):
     db = _db(settings)
     client = FakeClient()
     runner = GraphRunner(db, settings, client=client)
-    db.set_pipeline(one_node_graph(ImageNode, prompt_text="x"))
+    pipeline = one_node_graph(ImageNode, prompt_text="x")
+    pipeline.scene_detection = SceneDetection(
+        threshold=0.1, min_scene_seconds=0.2, adaptive=False
+    )
+    db.set_pipeline(pipeline)
     item = runner.ingest([video_file])[0]
     runner.prepare_media(item.id)
     scenes = db.list_scenes(item.id)

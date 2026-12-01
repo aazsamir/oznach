@@ -1712,6 +1712,8 @@ function fillPipelineSettings(pipeline) {
   $("#sd-max").value = detection.max_scene_seconds ?? "";
   $("#sd-skip-start").value = detection.skip_start_seconds ?? 0;
   $("#sd-skip-end").value = detection.skip_end_seconds ?? 0;
+  $("#sd-adaptive").checked = detection.adaptive !== false;
+  $("#sd-target").value = detection.target_scene_seconds ?? "";
   $("#pl-image-model").value = pipeline.default_image_model ?? "";
   $("#pl-video-model").value = pipeline.default_video_model ?? "";
   $("#pl-text-model").value = pipeline.default_text_model ?? "";
@@ -1732,6 +1734,8 @@ function readPipelineSettings() {
     max_scene_seconds: nullableNumber($("#sd-max").value),
     skip_start_seconds: Math.max(0, numberOr($("#sd-skip-start").value, 0)),
     skip_end_seconds: Math.max(0, numberOr($("#sd-skip-end").value, 0)),
+    adaptive: $("#sd-adaptive").checked,
+    target_scene_seconds: nullableNumber($("#sd-target").value),
   };
   draft.default_image_model = emptyToNull($("#pl-image-model").value);
   draft.default_video_model = emptyToNull($("#pl-video-model").value);
@@ -2297,6 +2301,7 @@ function bind() {
   $("#graph-fit").addEventListener("click", () => fitGraphView());
   for (const id of ["#pl-name", "#pl-version", "#pl-notes", "#pl-system", "#pl-prefix",
     "#sd-enabled", "#sd-threshold", "#sd-min", "#sd-max", "#sd-skip-start", "#sd-skip-end",
+    "#sd-adaptive", "#sd-target",
     "#pl-image-model", "#pl-video-model", "#pl-text-model"]) {
     const input = $(id);
     input.addEventListener("change", () => {

@@ -66,8 +66,13 @@ def test_detect_scenes_disabled(video_file: Path):
 
 @requires_ffmpeg
 def test_detect_scenes_finds_cut(video_file: Path):
+    # adaptive off: this test is about finding the cut, not about scene budget
     spans = media_mod.detect_scenes(
-        video_file, 3.0, SceneDetection(enabled=True, threshold=0.1, min_scene_seconds=0.2)
+        video_file,
+        3.0,
+        SceneDetection(
+            enabled=True, threshold=0.1, min_scene_seconds=0.2, adaptive=False
+        ),
     )
     assert len(spans) >= 2
     assert spans[0][0] == 0.0
@@ -174,3 +179,53 @@ def test_extract_single_frame(video_file: Path, tmp_path: Path):
     frames = media_mod.extract_frames(video_file, 0.0, 1.0, 1, tmp_path / "single")
     assert len(frames) == 1
     assert frames[0].exists()
+
+
+def test_target_scene_seconds_scales_with_duration():
+    detection = SceneDetection()
+    assert detection.target_seconds(60) == pytest.approx(8.0, abs=0.1)
+    assert detection.target_seconds(7 * 60) == pytest.approx(17.4, abs=0.5)
+    assert detection.target_seconds(60 * 60) == pytest.approx(41.2, abs=0.5)
+    # A two-hour film keeps ~1-minute scenes; the ceiling stops a very long
+    # stream from producing multi-minute ones, and a 5 s clip does not get
+    # sub-second scenes.
+    assert detection.target_seconds(2 * 3600) == pytest.approx(54.3, abs=0.5)
+    assert detection.target_seconds(8 * 3600) == pytest.approx(90.0)
+    assert detection.target_seconds(5) == pytest.approx(3.0)
+
+
+def test_target_scene_seconds_can_be_overridden_or_disabled():
+    assert SceneDetection(target_scene_seconds=12.5).target_seconds(3600) == 12.5
+    assert SceneDetection(adaptive=False).target_seconds(3600) is None
+    assert SceneDetection(target_scene_seconds=12.5, adaptive=False).target_seconds(60) == 12.5
+
+
+def test_coalesce_merges_the_shortest_scenes_first():
+    spans = [
+        (0.0, 10.0),
+        (10.0, 11.0),  # runt
+        (11.0, 25.0),
+        (25.0, 26.0),  # runt
+        (26.0, 40.0),
+    ]
+    merged = media_mod._coalesce(spans, 3)
+    assert len(merged) == 3
+    assert merged[0][0] == 0.0 and merged[-1][1] == 40.0
+    # every original boundary is either kept or swallowed, never shifted
+    assert merged[0] == (0.0, 11.0)
+    assert merged[1] == (11.0, 26.0)
+    assert merged[2] == (26.0, 40.0)
+
+
+@requires_ffmpeg
+def test_detect_scenes_respects_the_target_length(video_file: Path):
+    """A 3 s clip with a cut is one scene when the target says so."""
+
+    spans = media_mod.detect_scenes(
+        video_file,
+        3.0,
+        SceneDetection(threshold=0.1, min_scene_seconds=0.2, target_scene_seconds=2.5),
+    )
+    assert len(spans) == 1
+    assert spans[0][0] == 0.0
+    assert spans[0][1] == pytest.approx(3.0, abs=0.2)

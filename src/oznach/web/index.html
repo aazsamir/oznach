@@ -175,7 +175,21 @@
               <label>Max scene seconds <input id="sd-max" type="number" step="0.1" min="0" placeholder="no limit" /></label>
               <label>Skip start (s) <input id="sd-skip-start" type="number" step="0.1" min="0" /></label>
               <label>Skip end (s) <input id="sd-skip-end" type="number" step="0.1" min="0" /></label>
+              <label class="check" title="short clips get shorter scenes than long ones">
+                <input type="checkbox" id="sd-adaptive" /> adaptive scene length
+              </label>
+              <label>Target scene seconds
+                <input id="sd-target" type="number" step="0.5" min="0.5" placeholder="derived from duration" />
+              </label>
             </div>
+            <p class="hint">
+              With adaptive on, the target average scene length grows with the
+              media: about 8 s for a minute, 17 s for seven minutes, 41 s for an
+              hour. Cuts that would make a scene shorter than the target are
+              merged shortest-first, and scenes longer than twice the target are
+              split. Leave the target empty to derive it; set it to pin one
+              length for every video.
+            </p>
 
             <h3 class="section-title">Defaults for every model call</h3>
             <p class="hint">

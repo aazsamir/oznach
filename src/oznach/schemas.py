@@ -592,6 +592,15 @@ class Edge(BaseModel):
     target_port: str = Field(alias="to_port")
 
 
+#: Average scene length that adaptive detection aims for, in seconds, as a
+#: function of the media duration: ``BASE * (minutes ** EXPONENT)``. A 1-minute
+#: clip lands on ~8 s per scene, a 7-minute one on ~17 s, an hour on ~41 s.
+ADAPTIVE_BASE_SECONDS = 8.0
+ADAPTIVE_EXPONENT = 0.4
+ADAPTIVE_MIN_SECONDS = 3.0
+ADAPTIVE_MAX_SECONDS = 90.0
+
+
 class SceneDetection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -599,10 +608,34 @@ class SceneDetection(BaseModel):
     # ffmpeg scene score threshold (0..1); lower = more cuts.
     threshold: float = Field(default=0.1, gt=0.0, le=1.0)
     min_scene_seconds: float = Field(default=1.0, ge=0.0)
-    # Scenes longer than this are split into equal chunks (None = never).
+    # Scenes longer than this are split into equal chunks (None = derived).
     max_scene_seconds: float | None = Field(default=None, gt=0.0)
     skip_start_seconds: float = Field(default=0.0, ge=0.0)
     skip_end_seconds: float = Field(default=0.0, ge=0.0)
+    #: Scale the target scene length with the duration instead of using one
+    #: setting for a 30-second clip and a 2-hour film.
+    adaptive: bool = True
+    #: Explicit average scene length; empty = derived from the duration.
+    target_scene_seconds: float | None = Field(default=None, gt=0.0)
+
+    def target_seconds(self, duration: float) -> float | None:
+        """Desired average scene length, or None to leave the cuts alone.
+
+        Short clips are cheap to over-segment (a 40-second video with four
+        scenes hides most of what happens in it), while a one-hour video with
+        the same density would produce hundreds of scenes and hundreds of model
+        calls. The curve grows sub-linearly: ``8 * minutes ** 0.4``.
+        """
+
+        if self.target_scene_seconds:
+            return self.target_scene_seconds
+        if not self.adaptive or duration <= 0:
+            return None
+        minutes = max(duration, 1.0) / 60.0
+        return min(
+            ADAPTIVE_MAX_SECONDS,
+            max(ADAPTIVE_MIN_SECONDS, ADAPTIVE_BASE_SECONDS * minutes**ADAPTIVE_EXPONENT),
+        )
 
 
 class GraphError(ValueError):

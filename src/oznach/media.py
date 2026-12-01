@@ -171,6 +171,29 @@ def _split_long(
     return out
 
 
+def _coalesce(spans: list[tuple[float, float]], budget: int) -> list[tuple[float, float]]:
+    """Merge the shortest scenes into a neighbour until ``budget`` is met.
+
+    Shortest-first keeps the cuts that matter: a 20-second establishing shot
+    survives while a 1.2-second flash gets folded into its neighbour.
+    """
+
+    merged = list(spans)
+    while len(merged) > max(1, budget):
+        index = min(range(len(merged)), key=lambda i: merged[i][1] - merged[i][0])
+        if index == 0:
+            partner = 1
+        elif index == len(merged) - 1:
+            partner = index - 1
+        else:
+            left = merged[index - 1][1] - merged[index - 1][0]
+            right = merged[index + 1][1] - merged[index + 1][0]
+            partner = index - 1 if left <= right else index + 1
+        first, second = sorted((index, partner))
+        merged[first : second + 1] = [(merged[first][0], merged[second][1])]
+    return merged
+
+
 def _merge_short(spans: list[tuple[float, float]], min_seconds: float) -> list[tuple[float, float]]:
     if min_seconds <= 0 or not spans:
         return spans
@@ -251,7 +274,17 @@ def detect_scenes(
         if boundaries[i + 1] > boundaries[i]
     ]
     spans = _merge_short(spans, detection.min_scene_seconds)
-    spans = _split_long(spans, detection.max_scene_seconds)
+
+    # Adaptive: a duration-aware target length. Too many cuts get merged
+    # shortest-first; scenes far longer than the target get split (the target
+    # doubles as the default maximum).
+    target = detection.target_seconds(end_offset - start_offset)
+    if target:
+        budget = max(1, round((end_offset - start_offset) / target))
+        spans = _coalesce(spans, budget)
+        spans = _split_long(spans, detection.max_scene_seconds or target * 2)
+    else:
+        spans = _split_long(spans, detection.max_scene_seconds)
     return spans or [(0.0, round(duration, 3))]
 
 

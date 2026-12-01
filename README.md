@@ -16,7 +16,9 @@ multimodal GGUF model served by `llama-server` works.
   that still has no captions — one background job with a progress bar and a stop
   button.
 - **JSON API** (FastAPI) and a **CLI** (`oznach`) over the same engine.
-- **Scene detection** for videos with ffmpeg, with min/max scene length.
+- **Scene detection** for videos with ffmpeg: an adaptive target scene length
+  (a minute gets ~8 s scenes, an hour ~41 s) so one setting fits a 30-second
+  clip and a two-hour film, with min/max overrides.
 - **Graph pipeline** — connect nodes on a canvas (litegraph); a node's level
   (per run / per media / per scene) is derived from its wiring, and the
   `combine` node lets a prompt work on every scene's captions at once.
@@ -187,6 +189,29 @@ Ports are typed (`text`, `tags`) and validated when the graph is saved: unknown
 ports, type mismatches, scene values feeding a media-only node and cycles are all
 rejected with a message naming the node. A value from a *lower* level is
 broadcast, so a per-media prompt can feed a per-scene node.
+
+### Scene detection
+
+`scene_detection` on the pipeline controls how a video is cut:
+
+| key | meaning |
+| --- | --- |
+| `threshold` | ffmpeg `scdet` score (0..1); lower finds more cuts |
+| `min_scene_seconds` | cuts closer than this are ignored |
+| `max_scene_seconds` | scenes longer than this are split (empty = 2× the target) |
+| `adaptive` | scale the target scene length with the duration (default on) |
+| `target_scene_seconds` | pin the average length instead of deriving it |
+
+With `adaptive` on, the target average is `8 * minutes ** 0.4` seconds, clamped
+to 3–90 s: 30 s → 5 s, 1 min → 8 s, 7 min → 17 s, 30 min → 31 s, 1 h → 41 s.
+Detected cuts are then merged shortest-first until the scene count fits that
+target, and scenes longer than twice the target are split, so a long static
+take still becomes several captions. `adaptive: false` restores the old
+behaviour (only `min_scene_seconds` / `max_scene_seconds` apply).
+
+Re-detecting scenes (`oznach prepare --force`, or the media page button)
+replaces the scenes, which cascades to their captions — the cached model calls
+go with them.
 
 ### Outputs and caching
 

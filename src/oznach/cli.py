@@ -290,6 +290,19 @@ def cmd_caption_scene(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_pipeline_file(path: Path) -> Pipeline:
+    """Load a graph file, converting a pre-graph (``steps``) pipeline."""
+
+    import json as _json
+
+    from .migrate import graph_from_legacy_pipeline, is_legacy
+
+    data = _json.loads(path.read_text("utf-8"))
+    if is_legacy(data):
+        return graph_from_legacy_pipeline(data)
+    return Pipeline.model_validate(data)
+
+
 def cmd_pipeline(args: argparse.Namespace) -> int:
     settings = _settings(args)
     settings.ensure_dirs()
@@ -302,7 +315,7 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
             target.write_text(db.get_pipeline().model_dump_json(indent=2) + "\n", encoding="utf-8")
             print(f"wrote {target}")
         elif args.action == "import":
-            pipeline = Pipeline.model_validate_json(Path(args.file).read_text("utf-8"))
+            pipeline = _load_pipeline_file(Path(args.file))
             db.set_pipeline(pipeline)
             print(
                 f"imported pipeline {pipeline.name!r} with "
@@ -312,7 +325,7 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
             db.reset_pipeline()
             print("pipeline reset to defaults")
         elif args.action == "validate":
-            pipeline = Pipeline.model_validate_json(Path(args.file).read_text("utf-8"))
+            pipeline = _load_pipeline_file(Path(args.file))
             _print(
                 {
                     "name": pipeline.name,

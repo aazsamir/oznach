@@ -1064,6 +1064,10 @@ function registerNodeClasses() {
       this.ozEnabled = true;
     }
     OzNode.title = spec.label;
+    OzNode.prototype.onConnectionsChange = function onConnectionsChange() {
+      if (state.graphLoading) return;
+      scheduleGraphSync();
+    };
     OzNode.prototype.onDrawForeground = function drawNodeBody(ctx) {
       if (this.flags?.collapsed || !this.previewText) return;
       const top = previewTop(Math.max((this.inputs || []).length, (this.outputs || []).length));
@@ -1087,6 +1091,7 @@ function registerNodeClasses() {
 }
 
 function buildGraph() {
+  state.graphLoading = true;
   const graph = new LGraph();
   const byId = new Map();
   for (const draft of state.pipelineDraft.nodes) {
@@ -1110,6 +1115,7 @@ function buildGraph() {
     from.connect(fromSlot, to, toSlot);
   }
   graph.onNodeRemoved = onCanvasNodeRemoved;
+  state.graphLoading = false;
   return { graph, byId };
 }
 
@@ -1204,7 +1210,13 @@ function renderGraph() {
       renderSidePanel(null);
     };
     state.lgCanvas.onNodeMoved = () => afterGraphEdit(true);
-    canvasEl.addEventListener("mouseup", () => afterGraphEdit(false));
+    canvasEl.addEventListener("mouseup", () => afterGraphEdit(true));
+    window.addEventListener("mouseup", () => {
+      if (state.lgCanvas) scheduleGraphSync();
+    });
+    // litegraph listens for keydown on the canvas itself, so it has to be
+    // focusable for Delete to remove the selected node.
+    canvasEl.addEventListener("pointerdown", () => canvasEl.focus());
     window.addEventListener("resize", () => {
       if (!state.lgCanvas) return;
       state.lgCanvas.resize();
@@ -1248,22 +1260,38 @@ function syncPositions() {
 }
 
 function syncEdges() {
+  // Read the graph from the *input slots*: litegraph stores links as LLink
+  // objects (`{origin_id, origin_slot, ...}`) whose shape is not the serialized
+  // array, so iterating `graph.links` directly is a trap.
   const edges = [];
-  for (const [linkId, link] of Object.entries(state.lgGraph.links || {})) {
-    if (!Array.isArray(link)) continue;
-    const [, originId, originSlot, targetId, targetSlot] = link;
-    if (linkId === undefined) continue;
-    const from = state.lgGraph.getNodeById(originId);
-    const to = state.lgGraph.getNodeById(targetId);
-    if (!from || !to) continue;
-    edges.push({
-      from: from.ozId,
-      from_port: from.outputs?.[originSlot]?.name || "text",
-      to: to.ozId,
-      to_port: to.inputs?.[targetSlot]?.name || "prompt",
-    });
+  const seen = new Set();
+  for (const lgNode of state.lgGraph?._nodes || []) {
+    if (!lgNode.ozId) continue;
+    for (const [slot, input] of (lgNode.inputs || []).entries()) {
+      if (input.link == null) continue;
+      const link = state.lgGraph.links[input.link];
+      if (!link) continue;
+      const originId = link.origin_id ?? link[1];
+      const originSlot = link.origin_slot ?? link[2];
+      const source = state.lgGraph.getNodeById(originId);
+      if (!source || !source.ozId) continue;
+      const key = `${source.ozId}.${originSlot}->${lgNode.ozId}.${slot}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        from: source.ozId,
+        from_port: source.outputs?.[originSlot]?.name || "text",
+        to: lgNode.ozId,
+        to_port: input.name || "prompt",
+      });
+    }
   }
   state.pipelineDraft.edges = edges;
+}
+
+function scheduleGraphSync() {
+  clearTimeout(state.syncTimer);
+  state.syncTimer = setTimeout(() => afterGraphEdit(false), 0);
 }
 
 function graphSignature() {
@@ -1624,6 +1652,15 @@ async function savePipeline() {
     readPipelineSettings();
     syncPositions();
     syncEdges();
+    const drawn = (state.lgGraph?._nodes || []).some((node) =>
+      (node.inputs || []).some((input) => input.link != null)
+    );
+    if (drawn && state.pipelineDraft.edges.length === 0) {
+      // Never clobber a wired graph because the readback failed.
+      $("#pipeline-output").textContent =
+        "refusing to save: the canvas has connections but none could be read back";
+      return;
+    }
     payload = state.pipelineDraft;
   }
   try {

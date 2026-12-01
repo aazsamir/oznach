@@ -147,6 +147,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.middleware("http")
+    async def revalidate_ui_assets(request: Request, call_next: Any) -> Any:
+        """Make browsers revalidate the bundled UI instead of caching it.
+
+        A locally served app.js that a browser keeps from before an upgrade
+        silently talks to a newer API — that is how a UI bug can outlive its
+        fix. Revalidation keeps the ETag (a 304 is still cheap).
+        """
+
+        response = await call_next(request)
+        if request.url.path.endswith((".js", ".css", ".html")) or request.url.path == "/":
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+    @app.middleware("http")
     async def request_log(request: Request, call_next: Any) -> Any:
         started = time.monotonic()
         response = await call_next(request)

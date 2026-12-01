@@ -190,3 +190,27 @@ def test_export_schema(cli_env, capsys):
     assert run(args, "export", "--schema") == 0
     schema = json.loads(capsys.readouterr().out)
     assert schema["title"] == "ExportRow"
+
+
+def test_pipeline_import_accepts_a_legacy_file(cli_env, capsys, tmp_path):
+    """A pipeline file from before the graph still imports, converted."""
+
+    import json
+
+    args, tmp_path = cli_env
+    legacy = {
+        "name": "old",
+        "steps": [
+            {"id": "describe", "type": "image", "prompt": "describe it"},
+            {"id": "tags", "type": "tags", "prompt": "tags\n{tag_list}\n{captions}"},
+        ],
+    }
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps(legacy))
+    assert run(args, "pipeline", "import", "--file", str(path)) == 0
+    # literal+image, literal+tags+sink: five nodes, four wires
+    assert "5 nodes and 4 edges" in capsys.readouterr().out
+    assert run(args, "--json", "pipeline", "show") == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert {"describe", "tags", "store_tags"} <= {node["id"] for node in shown["nodes"]}
+    assert shown["edges"]

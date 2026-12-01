@@ -9,7 +9,8 @@ multimodal GGUF model served by `llama-server` works.
 
 ## Features
 
-- **Web UI** for browsing media, editing the pipeline, managing tags and jobs.
+- **Web UI** for browsing media (paged, 200 per page), editing the pipeline,
+  managing tags and jobs.
   The dashboard filters by path, status, captions (with/without, or text inside a
   caption) and tags, and re-captions a selection, everything, or only the media
   that still has no captions — one background job with a progress bar and a stop
@@ -354,7 +355,7 @@ tokens, so `1 MP` is pure waste — pick native or 0.5 MP.
 | POST | `/api/tags/one` | upsert one tag by name |
 | PUT/PATCH | `/api/tags/{id}` | update a tag (partial) |
 | DELETE | `/api/tags/{id}` | delete a tag |
-| GET | `/api/media` | list media; filters: `status`, `kind`, `query`, `has_scenes`, `has_captions`, `caption_query`, repeatable `tag` + `tag_mode=all\|any` |
+| GET | `/api/media` | list media; filters: `status`, `kind`, `query`, `has_scenes`, `has_captions`, `caption_query`, repeatable `tag` + `tag_mode=all\|any`; paging: `limit` (default 100, max 10000) + `offset` |
 | POST | `/api/media/recaption` | queue one run over `scope=all`, `missing_captions` or `media_ids` (202) |
 | POST | `/api/media/prepare` | queue scene detection only over `scope=all`, `missing_scenes` or `media_ids` (202) |
 | POST | `/api/media/ingest` | ingest paths synchronously |

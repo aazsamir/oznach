@@ -224,8 +224,12 @@ function mediaThumb(item) {
   return `/api/media/${item.id}/thumbnail`;
 }
 
-function mediaFilterParams() {
-  const params = new URLSearchParams({ limit: "200" });
+//: One page of the media list. Hundreds of items are fetched in chunks instead
+//: of one huge request (and one huge DOM).
+const MEDIA_PAGE = 200;
+
+function mediaFilterParams(offset = 0, limit = MEDIA_PAGE) {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   const query = $("#media-filter").value.trim();
   const status = $("#media-status").value;
   const captions = $("#media-captions").value;
@@ -305,26 +309,49 @@ function mediaRow(item) {
   );
 }
 
-async function loadMedia() {
-  const params = mediaFilterParams();
+async function loadMedia({ append = false } = {}) {
+  const offset = append ? state.media.length : 0;
+  const params = mediaFilterParams(offset);
+  let page;
   try {
-    state.media = await api(`/api/media?${params.toString()}`);
+    page = await api(`/api/media?${params.toString()}`);
   } catch (error) {
     $("#media-list").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
     return;
   }
+  state.media = append ? [...state.media, ...page] : page;
   const visible = new Set(state.media.map((item) => item.id));
   // Drop selections that the current filter no longer shows.
   for (const id of [...state.selected]) if (!visible.has(id)) state.selected.delete(id);
+
   const list = $("#media-list");
   if (!state.media.length) {
     list.replaceChildren(
       el("div", { class: "output" }, "no media matches — clear the filters or ingest some paths")
     );
+  } else if (append) {
+    list.append(...page.map(mediaRow));
   } else {
     list.replaceChildren(...state.media.map(mediaRow));
   }
+  paintMediaPager(page.length);
   paintSelection();
+}
+
+//: "Load more" only makes sense while a full page comes back; the count tells
+//: you whether a filter is hiding the rest.
+function paintMediaPager(lastPageSize) {
+  const row = $("#media-more-row");
+  const count = $("#media-count");
+  if (!row) return;
+  const more = lastPageSize >= MEDIA_PAGE;
+  row.hidden = !state.media.length;
+  if (count) {
+    count.textContent = more
+      ? `${state.media.length} shown — load more to see the rest`
+      : `${state.media.length} shown`;
+  }
+  $("#media-more").hidden = !more;
 }
 
 async function loadMediaTagOptions() {
@@ -2144,21 +2171,22 @@ function bind() {
     }
   });
 
-  $("#media-refresh").addEventListener("click", loadMedia);
+  $("#media-refresh").addEventListener("click", () => loadMedia());
+  $("#media-more").addEventListener("click", () => loadMedia({ append: true }));
   $("#media-filter").addEventListener("input", () => {
     clearTimeout(bind._timer);
-    bind._timer = setTimeout(loadMedia, 250);
+    bind._timer = setTimeout(() => loadMedia(), 250);
   });
-  $("#media-status").addEventListener("change", loadMedia);
-  $("#media-captions").addEventListener("change", loadMedia);
-  $("#media-scenes").addEventListener("change", loadMedia);
+  $("#media-status").addEventListener("change", () => loadMedia());
+  $("#media-captions").addEventListener("change", () => loadMedia());
+  $("#media-scenes").addEventListener("change", () => loadMedia());
   $("#media-caption-query").addEventListener("input", () => {
     clearTimeout(bind._captionTimer);
-    bind._captionTimer = setTimeout(loadMedia, 300);
+    bind._captionTimer = setTimeout(() => loadMedia(), 300);
   });
-  $("#media-tag").addEventListener("change", loadMedia);
-  $("#media-tag-extra").addEventListener("change", loadMedia);
-  $("#media-tag-mode").addEventListener("change", loadMedia);
+  $("#media-tag").addEventListener("change", () => loadMedia());
+  $("#media-tag-extra").addEventListener("change", () => loadMedia());
+  $("#media-tag-mode").addEventListener("change", () => loadMedia());
   $("#media-select-all").addEventListener("change", (event) => {
     for (const item of state.media) {
       if (event.target.checked) state.selected.add(item.id);

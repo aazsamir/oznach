@@ -652,7 +652,7 @@ async function pollJob(jobId, { isAlive, onUpdate }) {
 }
 
 /* ------------------------------------------------- media-wide recaption */
-// "Re-caption all scenes" queues one job on the server that walks the scenes
+// "Re-run whole media" queues one job on the server that walks the scenes
 // one at a time; the bar follows the job and the cards update from SSE events.
 function paintMediaCaption(job) {
   const box = $("#media-caption-progress");
@@ -683,7 +683,7 @@ function resetMediaCaption() {
   }
   if (button) {
     button.disabled = false;
-    button.textContent = "Re-caption all scenes";
+    button.textContent = "Re-run whole media";
   }
   if (stop) {
     stop.hidden = true;

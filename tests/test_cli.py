@@ -214,3 +214,41 @@ def test_pipeline_import_accepts_a_legacy_file(cli_env, capsys, tmp_path):
     shown = json.loads(capsys.readouterr().out)
     assert {"describe", "tags", "store_tags"} <= {node["id"] for node in shown["nodes"]}
     assert shown["edges"]
+
+
+def test_serve_reload_flags_and_env_passthrough():
+    """`--reload` (alias `--watch`) hands the CLI overrides to the child process."""
+
+    import argparse
+
+    from oznach.cli import _env_overrides, build_parser
+
+    parser = build_parser()
+    assert parser.parse_args(["serve", "--reload"]).reload is True
+    assert parser.parse_args(["serve", "--watch"]).reload is True
+    assert parser.parse_args(["serve"]).reload is False
+
+    args = argparse.Namespace(
+        db="/tmp/x.db",
+        data_dir=None,
+        base_url="http://host:1234/v1",
+        image_model=None,
+        video_model="vid",
+        text_model=None,
+        concurrency=4,
+        host="0.0.0.0",
+        port=9000,
+        log_level="debug",
+        access_log=False,
+    )
+    env = _env_overrides(args)
+    assert env == {
+        "OZNACH_DB_PATH": "/tmp/x.db",
+        "OZNACH_LLM_BASE_URL": "http://host:1234/v1",
+        "OZNACH_VIDEO_MODEL": "vid",
+        "OZNACH_CONCURRENCY": "4",
+        "OZNACH_HOST": "0.0.0.0",
+        "OZNACH_PORT": "9000",
+        "OZNACH_LOG_LEVEL": "debug",
+        "OZNACH_ACCESS_LOG": "False",
+    }

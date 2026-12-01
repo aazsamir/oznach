@@ -476,7 +476,15 @@ node evaluation).
 
 ```bash
 .venv/bin/python -m pytest --cov=oznach --cov-report=term-missing
+oznach serve --reload        # or --watch: restart on every .py change
 ```
+
+`--reload` runs uvicorn's reloader over `src/oznach/`: the CLI flags travel to
+the child process as `OZNACH_*` variables (a reloaded app is re-imported, so it
+cannot be handed an object), and only `.py` files are watched — the web assets
+are served from disk per request, so JS/CSS edits just need a browser refresh.
+Shutdown is capped at 3 s because the job event stream is a long-lived SSE
+response; otherwise Ctrl-C and the reloader would wait for an open browser tab.
 
 Tests generate their own media with ffmpeg; no network access is required. The
 llama.cpp client is exercised with `httpx.MockTransport`, and the engine with a

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -538,37 +539,83 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _env_overrides(args: argparse.Namespace) -> dict[str, str]:
+    """The CLI flags, as ``OZNACH_*`` variables.
+
+    The reloader starts the app in a *child* process, so settings cannot be
+    handed over as an object: they travel through the environment (which is the
+    highest-precedence source anyway).
+    """
+
+    pairs = {
+        "db_path": getattr(args, "db", None),
+        "data_dir": getattr(args, "data_dir", None),
+        "llm_base_url": getattr(args, "base_url", None),
+        "image_model": getattr(args, "image_model", None),
+        "video_model": getattr(args, "video_model", None),
+        "text_model": getattr(args, "text_model", None),
+        "concurrency": getattr(args, "concurrency", None),
+        "host": getattr(args, "host", None),
+        "port": getattr(args, "port", None),
+        "log_level": getattr(args, "log_level", None),
+        "access_log": getattr(args, "access_log", None),
+    }
+    return {
+        f"OZNACH_{key.upper()}": str(value)
+        for key, value in pairs.items()
+        if value is not None
+    }
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     settings = _settings(args)
     settings.ensure_dirs()
     import uvicorn
 
-    from .app import create_app
-
     logging.basicConfig(
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    app = create_app(settings)
     log_level = (args.log_level or settings.log_level).lower()
     access_log_enabled = settings.access_log if args.access_log is None else args.access_log
+    host = args.host or settings.host
+    port = args.port or settings.port
     log.info(
-        "serving on http://%s:%s (auth=%s, jobs=%d)",
-        args.host or settings.host,
-        args.port or settings.port,
+        "serving on http://%s:%s (auth=%s, jobs=%d%s)",
+        host,
+        port,
         "token" if settings.auth_enabled else "off",
         settings.max_concurrent_jobs,
+        ", reload" if args.reload else "",
     )
-    uvicorn.run(
-        app,
-        host=args.host or settings.host,
-        port=args.port or settings.port,
-        log_level=log_level,
-        access_log=access_log_enabled,
+    common = {
+        "host": host,
+        "port": port,
+        "log_level": log_level,
+        "access_log": access_log_enabled,
         # The job manager and SQLite live in this process: keep one worker.
-        workers=1,
-        reload=False,
-    )
+        "workers": 1,
+        # `/api/jobs/events/stream` is a long-lived SSE response; without a cap
+        # a browser tab keeps it open and uvicorn waits for it forever, which
+        # makes Ctrl-C and the reloader hang on "Waiting for connections".
+        "timeout_graceful_shutdown": 3,
+    }
+    if args.reload:
+        # A reload needs an import string: uvicorn re-imports the module in a
+        # fresh process, and `oznach.app.__getattr__` rebuilds the app from the
+        # environment we just wrote.
+        os.environ.update(_env_overrides(args))
+        uvicorn.run(
+            "oznach.app:app",
+            reload=True,
+            reload_dirs=[str(Path(__file__).parent)],
+            reload_includes=["*.py"],
+            **{key: value for key, value in common.items() if key != "workers"},
+        )
+        return 0
+    from .app import create_app
+
+    uvicorn.run(create_app(settings), reload=False, **common)
     return 0
 
 
@@ -692,6 +739,13 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="log one line per HTTP request",
+    )
+    p.add_argument(
+        "--reload",
+        "--watch",
+        dest="reload",
+        action="store_true",
+        help="restart the server when the Python code changes (development)",
     )
     p.set_defaults(func=cmd_serve)
 

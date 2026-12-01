@@ -221,7 +221,25 @@ textarea {
 .caption .step { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
 .caption .text { white-space: pre-wrap; }
 
-.tag-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 520px; overflow: auto; }
+.tag-list { display: flex; flex-direction: column; gap: 14px; max-height: 520px; overflow: auto; }
+.tag-group { display: flex; flex-direction: column; gap: 6px; }
+.tag-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  position: sticky;
+  top: 0;
+  padding: 4px 0;
+  background: var(--bg-panel);
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  border-bottom: 1px solid var(--border);
+}
+.tag-group-head strong { color: var(--text); font-weight: 600; }
+.tag-count { font-size: 11px; color: var(--muted); background: var(--bg-soft); border-radius: 999px; padding: 0 7px; }
+.tag-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag-chip {
   display: flex;
   align-items: center;

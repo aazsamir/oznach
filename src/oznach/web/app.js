@@ -1808,31 +1808,85 @@ async function loadTags() {
     $("#tag-list").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
     return;
   }
-  $("#tag-list").replaceChildren(
-    ...state.tags.map((tag) =>
+  renderTagGroups();
+  paintTagCategories();
+}
+
+function tagChip(tag) {
+  return el(
+    "span",
+    { class: "tag-chip", title: tag.description || "" },
+    el("span", {}, tag.name),
+    el(
+      "button",
+      {
+        title: "delete",
+        onclick: async () => {
+          try {
+            await api(`/api/tags/${tag.id}`, { method: "DELETE" });
+            loadTags();
+          } catch (error) {
+            toast(`error: ${error.message}`, "bad");
+          }
+        },
+      },
+      "×"
+    )
+  );
+}
+
+//: Group order: categories alphabetically, uncategorised last.
+function tagGroups(tags) {
+  const groups = new Map();
+  for (const tag of tags) {
+    const key = (tag.category || "").trim() || "uncategorised";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(tag);
+  }
+  return [...groups.entries()].sort(([a], [b]) => {
+    if (a === "uncategorised") return 1;
+    if (b === "uncategorised") return -1;
+    return a.localeCompare(b);
+  });
+}
+
+function renderTagGroups() {
+  const list = $("#tag-list");
+  if (!state.tags.length) {
+    list.replaceChildren(el("div", { class: "output" }, "No tags match that filter."));
+    return;
+  }
+  const groups = tagGroups(state.tags);
+  list.replaceChildren(
+    ...groups.map(([category, tags]) =>
       el(
-        "span",
-        { class: "tag-chip" },
-        el("span", {}, tag.name),
-        tag.category ? el("span", { class: "cat" }, tag.category) : null,
+        "section",
+        { class: "tag-group" },
         el(
-          "button",
-          {
-            title: "delete",
-            onclick: async () => {
-              try {
-                await api(`/api/tags/${tag.id}`, { method: "DELETE" });
-                loadTags();
-              } catch (error) {
-                toast(`error: ${error.message}`, "bad");
-              }
-            },
-          },
-          "×"
-        )
+          "div",
+          { class: "tag-group-head" },
+          el("strong", {}, category),
+          el("span", { class: "tag-count" }, String(tags.length))
+        ),
+        el("div", { class: "tag-chips" }, ...tags.map(tagChip))
       )
     )
   );
+}
+
+//: Suggest the categories that already exist, so new tags join a group instead
+//: of silently creating a near-duplicate one.
+function paintTagCategories() {
+  const names = [...new Set(state.tags.map((tag) => (tag.category || "").trim()))]
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b));
+  let list = $("#tag-categories");
+  if (!list) {
+    list = el("datalist", { id: "tag-categories" });
+    $("#tag-category").after(list);
+    $("#tag-category").setAttribute("list", "tag-categories");
+  }
+  list.replaceChildren(...names.map((name) => el("option", { value: name })));
 }
 
 async function addTag(event) {

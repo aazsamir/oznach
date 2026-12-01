@@ -92,3 +92,8 @@ plain JS/CSS served from `src/oznach/web/` (litegraph canvas, no build step).
 Full documentation — pipeline semantics, caching, scene-detection math, frame
 size benchmarks, export schema, the complete API table and operational recipes —
 lives in [docs/GUIDE.md](docs/GUIDE.md).
+
+
+## AI Disclaimer
+
+This project is fully vibe-coded, use at your own risk (I'm using it to caption my own media).

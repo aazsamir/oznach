@@ -1510,7 +1510,17 @@ function renderSidePanel(nodeId) {
         : [el("code", { class: "node-id" }, draft.id), el("span", { class: "meta-dot" }, "·")]),
       el("span", {}, GROUP_LABELS[spec.group] || spec.group),
       el("span", { class: "meta-dot" }, "·"),
-      el("span", { class: "meta-level" }, LEVEL_LABELS[level] || level || "not connected")
+      el(
+        "span",
+        {
+          class: "meta-level",
+          title:
+            "Derived from the wiring, not a setting: feed the node scene-level " +
+            "text and it runs per scene; feed it a combine block and it runs once " +
+            "per media item.",
+        },
+        LEVEL_LABELS[level] || level || "not connected"
+      )
     ),
     labelled("Name", (() => {
       const input = el("input", { type: "text", class: "w-input", value: draft.name || "", placeholder: spec.label });

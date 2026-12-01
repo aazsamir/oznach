@@ -714,6 +714,15 @@ async function refreshSceneCard(sceneId) {
   }
 }
 
+//: Debounced: a media-level node finishing should repaint the header once, not
+//: once per node.
+function scheduleHeadRefresh() {
+  clearTimeout(state.headTimer);
+  state.headTimer = setTimeout(() => {
+    if (state.detail) refreshSceneCards();
+  }, 400);
+}
+
 async function refreshSceneCards() {
   const mediaId = state.detail?.id;
   if (!mediaId) return;
@@ -724,6 +733,15 @@ async function refreshSceneCards() {
     return;
   }
   state.detail = detail;
+  const head = $("#media-head");
+  if (head) head.replaceWith(renderMediaHead(detail));
+  const articles = $$("#media-detail .scene");
+  if (articles.length !== detail.scenes.length) {
+    // A job detected new scenes (or dropped some): the card list itself changed,
+    // so rebuild the page instead of patching cards that do not exist yet.
+    openMedia(detail.id);
+    return;
+  }
   for (const scene of detail.scenes) {
     const article = sceneArticle(scene.id);
     if (article) applySceneUpdate(article, scene);
@@ -829,6 +847,40 @@ async function startSceneCaption(article, scene) {
   }
 }
 
+// Title, status and the per-media results. Rebuilt in place after a job, so the
+// page does not need a reload and the video keeps playing.
+function renderMediaHead(detail) {
+  // The projected title is the useful name; the file name stays as a subtitle.
+  $("#media-title").textContent = detail.title || detail.path.split("/").pop();
+  const parts = [
+    el(
+      "div",
+      { class: "row" },
+      el("span", { class: `badge ${detail.status}` }, detail.status),
+      el("span", { class: "meta" }, `${detail.kind} · ${detail.width || "?"}×${detail.height || "?"}`),
+      detail.duration ? el("span", { class: "meta" }, fmtTime(detail.duration)) : null,
+      el(
+        "a",
+        { class: "button", href: `/api/media/${detail.id}/file`, target: "_blank" },
+        "Open file"
+      )
+    ),
+    el("div", { class: "media-path hint" }, detail.path),
+  ];
+  const outputs = (detail.outputs || []).filter((output) => output.kind !== "value");
+  if (outputs.length) {
+    parts.push(
+      el(
+        "div",
+        { class: "media-outputs" },
+        el("h4", {}, "Per-media results"),
+        ...outputs.map(outputCard)
+      )
+    );
+  }
+  return el("div", { class: "media-head", id: "media-head" }, ...parts);
+}
+
 async function openMedia(id) {
   showView("media");
   if (!state.captionWatch) resetMediaCaption();
@@ -841,35 +893,8 @@ async function openMedia(id) {
     return;
   }
   state.detail = detail;
-  // The projected title (when a media-level node wrote one) is the useful name;
-  // the file name stays visible as a subtitle.
-  $("#media-title").textContent = detail.title || detail.path.split("/").pop();
   const container = $("#media-detail");
-  const children = [];
-  children.push(
-    el(
-      "div",
-      { class: "row" },
-      el("span", { class: `badge ${detail.status}` }, detail.status),
-      el("span", { class: "meta" }, `${detail.kind} · ${detail.width || "?"}×${detail.height || "?"}`),
-      detail.duration ? el("span", { class: "meta" }, fmtTime(detail.duration)) : null,
-      el("a", { class: "button", href: `/api/media/${detail.id}/file`, target: "_blank" }, "Open file")
-    )
-  );
-  children.push(el("div", { class: "media-path hint" }, detail.path));
-  if (detail.description) {
-    children.push(el("p", { class: "media-description" }, detail.description));
-  }
-  if ((detail.outputs || []).length) {
-    children.push(
-      el(
-        "div",
-        { class: "media-outputs" },
-        el("h4", {}, "Per-media results"),
-        ...detail.outputs.filter((output) => output.kind !== "value").map(outputCard)
-      )
-    );
-  }
+  const children = [renderMediaHead(detail)];
   let videoEl = null;
   if (detail.kind === "video") {
     videoEl = el("video", {
@@ -2039,13 +2064,13 @@ function connectEvents() {
     if (payload.type === "media_progress") {
       loadStats();
     }
-    if (
-      state.captionWatch &&
-      payload.job_id === state.captionWatch.jobId &&
-      payload.type === "caption_step_done"
-    ) {
-      refreshSceneCard(payload.scene_id);
+    const watched = state.captionWatch && payload.job_id === state.captionWatch.jobId;
+    if (watched && payload.type === "node_done") {
+      // Scene nodes repaint their card; media-level ones change the header.
+      if (payload.scene_id) refreshSceneCard(payload.scene_id);
+      else scheduleHeadRefresh();
     }
+    if (payload.type === "job_finished" && state.detail) scheduleHeadRefresh();
   };
 }
 

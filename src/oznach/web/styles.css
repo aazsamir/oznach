@@ -648,8 +648,28 @@ textarea {
 .graph-side textarea { font-family: var(--mono); font-size: 12px; }
 .graph-side .bad-input { border-color: var(--danger); }
 
-.side-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .side-head .node-id { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.type-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #0f1115;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.side-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.side-meta .node-id { font-family: var(--mono); }
+.side-meta .meta-dot { opacity: 0.5; }
+.side-meta .meta-level { color: var(--accent); }
 
 .ports { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 .ports-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-top: 6px; }

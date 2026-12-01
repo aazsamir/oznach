@@ -1426,6 +1426,19 @@ function setNodeField(draft, name, value) {
   paintDirty();
 }
 
+const GROUP_LABELS = {
+  source: "source",
+  llm: "model call",
+  aggregate: "aggregate",
+  sink: "database write",
+};
+
+const LEVEL_LABELS = {
+  run: "once per run",
+  media: "once per media item",
+  scene: "once per scene",
+};
+
 function portSummary(spec, draft) {
   const edges = state.pipelineDraft.edges.filter((edge) => edge.to === draft.id);
   const inputs = (spec.inputs || []).map((port) => {
@@ -1474,12 +1487,30 @@ function renderSidePanel(nodeId) {
     return;
   }
   const spec = nodeSpec(draft.type);
+  const level = state.nodeLevels?.get(draft.id);
+  const group = NODE_GROUP_COLORS[spec.group] || NODE_GROUP_COLORS.llm;
   const parts = [
     el(
       "div",
       { class: "side-head" },
       el("strong", {}, spec.label),
-      el("code", { class: "node-id" }, draft.id)
+      el(
+        "span",
+        { class: "type-chip", style: `background:${group.color}`, title: "node type" },
+        draft.type
+      )
+    ),
+    el(
+      "div",
+      { class: "side-meta" },
+      // The type chip already shows the type; only the id is worth repeating
+      // when it differs from it.
+      ...(draft.id === spec.type
+        ? []
+        : [el("code", { class: "node-id" }, draft.id), el("span", { class: "meta-dot" }, "·")]),
+      el("span", {}, GROUP_LABELS[spec.group] || spec.group),
+      el("span", { class: "meta-dot" }, "·"),
+      el("span", { class: "meta-level" }, LEVEL_LABELS[level] || level || "not connected")
     ),
     labelled("Name", (() => {
       const input = el("input", { type: "text", class: "w-input", value: draft.name || "", placeholder: spec.label });
@@ -1495,8 +1526,17 @@ function renderSidePanel(nodeId) {
     portSummary(spec, draft),
   ];
   if (spec.description) parts.push(el("p", { class: "hint" }, spec.description));
-  const level = state.nodeLevels?.get(draft.id);
-  if (spec.output_kind && spec.output_kind !== "value") {
+  if (spec.sink) {
+    parts.push(
+      el(
+        "p",
+        { class: "hint stored-hint" },
+        draft.type === "store_field"
+          ? `Writes into media.${draft.field || "title"} so lists, search and the export see it.`
+          : "Writes the tags into the scene_tags table so they can be filtered and joined."
+      )
+    );
+  } else if (spec.output_kind && spec.output_kind !== "value") {
     parts.push(
       el(
         "p",
@@ -1505,7 +1545,7 @@ function renderSidePanel(nodeId) {
           "from the cache until something upstream changes."
       )
     );
-  } else if (spec.output_kind === "value") {
+  } else {
     parts.push(
       el("p", { class: "hint" }, "Result is transient: it only feeds downstream nodes.")
     );

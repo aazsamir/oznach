@@ -878,3 +878,15 @@ def test_plan_units_counts_scene_fan_out():
     )
     assert plan_units(pipeline, scenes) == expected  # type: ignore[arg-type]
     assert plan_units(pipeline, scenes, RunOptions(node_ids=["title"])) == 1  # type: ignore[arg-type]
+
+
+def test_reply_prefix_can_be_disabled_per_node(tmp_path: Path):
+    """A media-level label (a title) must not inherit the caption prefill."""
+
+    settings = _settings(tmp_path)
+    runner = GraphRunner(_db(settings), settings, client=FakeClient())
+    keeps = ImageNode(id="a")
+    drops = PromptNode(id="b", use_reply_prefix=False)
+    pipeline = Pipeline(reply_prefix="Result:", nodes=[keeps, drops])
+    assert runner.reply_prefix(pipeline, keeps) == "Result:"
+    assert runner.reply_prefix(pipeline, drops) is None

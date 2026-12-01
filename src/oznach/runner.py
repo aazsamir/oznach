@@ -570,6 +570,8 @@ class GraphRunner:
 
         if node.type not in ("image", "video", "prompt"):
             return None
+        if getattr(node, "use_reply_prefix", True) is False:
+            return None
         if getattr(node, "json_schema", None) is not None:
             return None
         return pipeline.reply_prefix or None

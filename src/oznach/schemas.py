@@ -200,6 +200,16 @@ def _llm_widgets(*extra: Widget) -> list[Widget]:
         Widget(name="top_p", kind="number", default=None, minimum=0.0, maximum=1.0, step=0.05),
         Widget(name="max_tokens", kind="number", default=1024, minimum=1, maximum=32768, step=64),
         Widget(name="model", kind="text", default=None, label="Model override"),
+        Widget(
+            name="use_reply_prefix",
+            kind="toggle",
+            default=True,
+            label="Reply prefix",
+            help=(
+                "Send the pipeline's assistant prefill. Turn it off for nodes whose "
+                "answer is not prose in that voice (a title, a label)."
+            ),
+        ),
         *extra,
         Widget(
             name="json_schema",
@@ -479,6 +489,8 @@ class _LLMFields(BaseModel):
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     max_tokens: int = Field(default=1024, ge=1, le=32768)
     model: str | None = Field(default=None, description="overrides the pipeline default")
+    #: Whether the pipeline-wide assistant prefill applies to this node.
+    use_reply_prefix: bool = True
     json_schema: dict[str, Any] | None = None
     extra_body: dict[str, Any] | None = None
 

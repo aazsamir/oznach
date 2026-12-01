@@ -14,14 +14,44 @@ const state = {
   // Set while a media-wide re-caption job runs, so the SSE stream can refresh
   // the scene cards as their captions land.
   captionWatch: null,
+  // Dashboard: ids ticked in the media list, and the running bulk job.
+  selected: new Set(),
+  bulkJob: null,
 };
 
 /* ------------------------------------------------------------------ utils */
+const TOKEN_KEY = "oznach_api_token";
+
+function apiToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const send = (token) =>
+    fetch(path, {
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "X-API-Token": token } : {}),
+      },
+      ...options,
+    });
+  let response = await send(apiToken());
+  if (response.status === 401) {
+    // The server has OZNACH_API_TOKEN set: ask once and remember it.
+    const entered = window.prompt("API token required (OZNACH_API_TOKEN):", "");
+    if (entered) {
+      try {
+        localStorage.setItem(TOKEN_KEY, entered.trim());
+      } catch {
+        /* private mode: keep it in memory only */
+      }
+      response = await send(entered.trim());
+    }
+  }
   if (!response.ok) {
     let detail = response.statusText;
     try {
@@ -184,48 +214,232 @@ function mediaThumb(item) {
   return `/api/media/${item.id}/thumbnail`;
 }
 
-async function loadMedia() {
+function mediaFilterParams() {
+  const params = new URLSearchParams({ limit: "200" });
   const query = $("#media-filter").value.trim();
   const status = $("#media-status").value;
-  const params = new URLSearchParams({ limit: "200" });
+  const captions = $("#media-captions").value;
+  const captionQuery = $("#media-caption-query").value.trim();
+  const tags = [$("#media-tag").value.trim(), $("#media-tag-extra").value.trim()].filter(Boolean);
   if (query) params.set("query", query);
   if (status) params.set("status", status);
+  const scenes = $("#media-scenes").value;
+  if (scenes === "yes") params.set("has_scenes", "true");
+  if (scenes === "no") params.set("has_scenes", "false");
+  if (captions === "yes") params.set("has_captions", "true");
+  if (captions === "no") params.set("has_captions", "false");
+  if (captionQuery) params.set("caption_query", captionQuery);
+  for (const tag of tags) params.append("tag", tag);
+  if (tags.length) params.set("tag_mode", $("#media-tag-mode").value);
+  return params;
+}
+
+function paintSelection() {
+  const label = $("#media-selection");
+  const button = $("#bulk-recaption");
+  const prepare = $("#bulk-prepare-selected");
+  const count = state.selected.size;
+  if (label) label.textContent = count ? `${count} selected` : "none selected";
+  if (button) {
+    button.disabled = count === 0 || Boolean(state.bulkJob);
+    button.textContent = count ? `Re-caption selected (${count})` : "Re-caption selected";
+  }
+  if (prepare) prepare.disabled = count === 0 || Boolean(state.bulkJob);
+  const all = $("#media-select-all");
+  if (all) {
+    const visible = state.media.map((item) => item.id);
+    all.checked = visible.length > 0 && visible.every((id) => state.selected.has(id));
+    all.indeterminate = !all.checked && visible.some((id) => state.selected.has(id));
+  }
+}
+
+function mediaRow(item) {
+  const checked = state.selected.has(item.id);
+  const checkbox = el("input", {
+    type: "checkbox",
+    class: "media-select",
+    checked,
+    title: "select for bulk re-caption",
+  });
+  checkbox.addEventListener("click", (event) => event.stopPropagation());
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) state.selected.add(item.id);
+    else state.selected.delete(item.id);
+    paintSelection();
+  });
+  return el(
+    "div",
+    {
+      class: `media-row${checked ? " selected" : ""}`,
+      onclick: () => {
+        location.hash = `#/media/${item.id}`;
+      },
+    },
+    checkbox,
+    el("img", { class: "thumb", src: mediaThumb(item), loading: "lazy", alt: "" }),
+    el(
+      "div",
+      { class: "info" },
+      el("div", { class: "path" }, item.path),
+      el(
+        "div",
+        { class: "meta" },
+        `${item.kind} · ${item.scene_count} scenes · ${item.caption_count} captions`,
+        item.duration ? ` · ${fmtTime(item.duration)}` : ""
+      )
+    ),
+    el("span", { class: `badge ${item.status}` }, item.status)
+  );
+}
+
+async function loadMedia() {
+  const params = mediaFilterParams();
   try {
     state.media = await api(`/api/media?${params.toString()}`);
   } catch (error) {
     $("#media-list").replaceChildren(el("div", { class: "output" }, `error: ${error.message}`));
     return;
   }
+  const visible = new Set(state.media.map((item) => item.id));
+  // Drop selections that the current filter no longer shows.
+  for (const id of [...state.selected]) if (!visible.has(id)) state.selected.delete(id);
   const list = $("#media-list");
   if (!state.media.length) {
-    list.replaceChildren(el("div", { class: "output" }, "no media yet — ingest some paths above"));
-    return;
+    list.replaceChildren(
+      el("div", { class: "output" }, "no media matches — clear the filters or ingest some paths")
+    );
+  } else {
+    list.replaceChildren(...state.media.map(mediaRow));
   }
-  list.replaceChildren(
-    ...state.media.map((item) =>
-      el(
-        "div",
-        { class: "media-row", onclick: () => { location.hash = `#/media/${item.id}`; } },
-        el("img", { class: "thumb", src: mediaThumb(item), loading: "lazy", alt: "" }),
-        el(
-          "div",
-          { class: "info" },
-          el("div", { class: "path" }, item.path),
-          el(
-            "div",
-            { class: "meta" },
-            `${item.kind} · ${item.scene_count} scenes · ${item.caption_count} captions`,
-            item.duration ? ` · ${fmtTime(item.duration)}` : ""
-          )
-        ),
-        el("span", { class: `badge ${item.status}` }, item.status)
-      )
-    )
+  paintSelection();
+}
+
+async function loadMediaTagOptions() {
+  try {
+    const tags = await api("/api/tags?limit=10000");
+    state.tags = tags;
+    const options = $("#media-tag-options");
+    if (options) {
+      options.replaceChildren(...tags.map((tag) => el("option", { value: tag.name })));
+    }
+  } catch (_) {
+    /* suggestions are a nicety */
+  }
+}
+
+/* ------------------------------------------------------ bulk recaption */
+function paintBulkJob(job) {
+  const box = $("#bulk-progress");
+  const label = $("#bulk-progress-label");
+  const stop = $("#bulk-stop");
+  if (!box) return;
+  const total = job.total || 0;
+  const finished = Math.min(total, (job.done || 0) + (job.failed || 0));
+  const stopping = job.cancel_requested && !JOB_FINISHED.has(job.status);
+  const waiting = job.status === "queued" || total === 0;
+  box.hidden = false;
+  box.classList.toggle("indeterminate", waiting || stopping);
+  const bar = box.querySelector(".progress > span");
+  if (bar) bar.style.width = total ? `${(finished / total) * 100}%` : "100%";
+  if (label) {
+    if (stopping) label.textContent = "stopping…";
+    else if (waiting) label.textContent = job.status === "queued" ? "queued…" : "starting…";
+    else label.textContent = `${finished}/${total} media`;
+  }
+  if (stop) {
+    stop.hidden = JOB_FINISHED.has(job.status);
+    stop.disabled = stopping;
+  }
+}
+
+function resetBulkJob() {
+  state.bulkJob = null;
+  const box = $("#bulk-progress");
+  if (box) {
+    box.hidden = true;
+    box.classList.remove("indeterminate");
+  }
+  $("#bulk-stop")?.setAttribute("hidden", "");
+  for (const id of [
+    "#bulk-all",
+    "#bulk-missing",
+    "#bulk-recaption",
+    "#bulk-prepare-selected",
+    "#bulk-prepare-missing",
+    "#bulk-prepare-all",
+  ]) {
+    const button = $(id);
+    if (button) button.disabled = false;
+  }
+  paintSelection();
+}
+
+const BULK_BUTTONS = [
+  "#bulk-all",
+  "#bulk-missing",
+  "#bulk-recaption",
+  "#bulk-prepare-selected",
+  "#bulk-prepare-missing",
+  "#bulk-prepare-all",
+];
+
+async function startBulkJob(path, payload, label, doneText) {
+  if (state.bulkJob) return;
+  for (const id of BULK_BUTTONS) {
+    const button = $(id);
+    if (button) button.disabled = true;
+  }
+  paintBulkJob({ status: "queued", total: 0, done: 0, failed: 0 });
+  $("#bulk-progress-label").textContent = label;
+  try {
+    const job = await api(path, { method: "POST", body: JSON.stringify(payload) });
+    state.bulkJob = job;
+    paintBulkJob(job);
+    const finished = await pollJob(job.id, {
+      isAlive: () => true,
+      onUpdate: (current) => paintBulkJob(current),
+    });
+    if (finished.status === "done") {
+      toast(doneText(finished.result || {}), "ok");
+      state.selected.clear();
+    } else if (finished.status === "cancelled") {
+      toast("bulk job stopped", "info");
+    } else {
+      toast(`error: ${finished.error || finished.status}`, "bad");
+    }
+  } catch (error) {
+    toast(`error: ${error.message}`, "bad");
+  } finally {
+    resetBulkJob();
+    await loadDashboard();
+  }
+}
+
+function startBulkRecaption(scope, mediaIds = null, label = "re-captioning…") {
+  const payload = { scope, force: true };
+  if (mediaIds) payload.media_ids = mediaIds;
+  return startBulkJob(
+    "/api/media/recaption",
+    payload,
+    label,
+    (result) => `${result.captions ?? 0} captions over ${result.scenes ?? 0} scenes`
+  );
+}
+
+function startBulkPrepare(scope, { force = false, mediaIds = null, label = "detecting scenes…" } = {}) {
+  const payload = { scope, force };
+  if (mediaIds) payload.media_ids = mediaIds;
+  return startBulkJob(
+    "/api/media/prepare",
+    payload,
+    label,
+    (result) => `${result.scenes ?? 0} scenes in ${result.media ?? 0} media`
   );
 }
 
 async function loadDashboard() {
   await Promise.all([loadStats(), loadMedia()]);
+  if (!state.tags.length) loadMediaTagOptions();
 }
 
 /* ---------------------------------------------------------- media detail */
@@ -694,6 +908,7 @@ function stepDefaults(type) {
       prompt: "Describe this scene in detail: the people, what they are doing, their clothing and appearance, the setting, and the lighting. Be concrete and factual.",
       frame_position: 0.5,
       max_side: null,
+      max_pixels: null,
     };
   }
   if (type === "video") {
@@ -704,6 +919,7 @@ function stepDefaults(type) {
       max_clip_seconds: 12,
       max_frames: 4,
       max_side: null,
+      max_pixels: null,
     };
   }
   return {
@@ -714,6 +930,7 @@ function stepDefaults(type) {
     max_tags: 20,
     allow_new_tags: false,
     min_confidence: 0,
+    scope: "scene",
   };
 }
 
@@ -760,6 +977,8 @@ function renderPipelineEditor(pipeline) {
   $("#pl-name").value = pipeline.name ?? "default";
   $("#pl-version").value = pipeline.version ?? 1;
   $("#pl-notes").value = pipeline.notes ?? "";
+  $("#pl-system").value = pipeline.system_prompt ?? "";
+  $("#pl-prefix").value = pipeline.reply_prefix ?? "";
   const detection = pipeline.scene_detection ?? {};
   $("#sd-enabled").checked = detection.enabled !== false;
   $("#sd-threshold").value = detection.threshold ?? 0.35;
@@ -778,6 +997,8 @@ function readPipelineMeta() {
   draft.name = $("#pl-name").value.trim() || "default";
   draft.version = Math.max(1, numberOr($("#pl-version").value, 1));
   draft.notes = $("#pl-notes").value;
+  draft.system_prompt = emptyToNull($("#pl-system").value);
+  draft.reply_prefix = emptyToNull($("#pl-prefix").value);
   draft.scene_detection = {
     enabled: $("#sd-enabled").checked,
     threshold: Math.min(1, Math.max(0.01, numberOr($("#sd-threshold").value, 0.35))),
@@ -815,6 +1036,16 @@ function typeFields(step) {
           value: step.max_side ?? "",
         })
       ),
+      labelled(
+        "Max pixels (optional, ~0.5 MP = 512000)",
+        el("input", {
+          type: "number",
+          class: "f-max-pixels",
+          min: "4096",
+          placeholder: "setting default",
+          value: step.max_pixels ?? "",
+        })
+      ),
     ];
   }
   if (step.type === "video") {
@@ -849,6 +1080,16 @@ function typeFields(step) {
           value: step.max_side ?? "",
         })
       ),
+      labelled(
+        "Max pixels (optional, ~0.5 MP = 512000)",
+        el("input", {
+          type: "number",
+          class: "f-max-pixels",
+          min: "4096",
+          placeholder: "setting default",
+          value: step.max_pixels ?? "",
+        })
+      ),
     ];
   }
   return [
@@ -872,6 +1113,15 @@ function typeFields(step) {
         max: "1",
         value: step.min_confidence ?? 0,
       })
+    ),
+    labelled(
+      "Scope",
+      el(
+        "select",
+        { class: "f-tag-scope" },
+        el("option", { value: "scene", selected: (step.scope ?? "scene") === "scene" }, "per scene"),
+        el("option", { value: "media", selected: step.scope === "media" }, "per media (one call)")
+      )
     ),
     checkbox("Allow new tags", "f-allow-new", step.allow_new_tags === true),
   ];
@@ -919,7 +1169,12 @@ function stepCard(step, index) {
       "System prompt",
       el(
         "textarea",
-        { class: "step-system", rows: "3", spellcheck: "false", placeholder: "optional" },
+        {
+          class: "step-system",
+          rows: "3",
+          spellcheck: "false",
+          placeholder: "override the pipeline system prompt (optional)",
+        },
         step.system_prompt ?? ""
       ),
       { wide: true }
@@ -1017,10 +1272,12 @@ function onStepInput(event) {
   else if (classes.contains("step-include-prev")) step.include_previous_captions = target.checked;
   else if (classes.contains("f-frame-position")) step.frame_position = Math.min(1, Math.max(0, numberOr(target.value, 0.5)));
   else if (classes.contains("f-max-side")) step.max_side = nullableNumber(target.value);
+  else if (classes.contains("f-max-pixels")) step.max_pixels = nullableNumber(target.value);
   else if (classes.contains("f-max-clip")) step.max_clip_seconds = Math.max(0.1, numberOr(target.value, 12));
   else if (classes.contains("f-max-frames")) step.max_frames = Math.max(1, Math.min(64, numberOr(target.value, 4)));
   else if (classes.contains("f-max-tags")) step.max_tags = Math.max(1, Math.min(200, numberOr(target.value, 20)));
   else if (classes.contains("f-min-confidence")) step.min_confidence = Math.min(1, Math.max(0, numberOr(target.value, 0)));
+  else if (classes.contains("f-tag-scope")) step.scope = target.value === "media" ? "media" : "scene";
   else if (classes.contains("f-allow-new")) step.allow_new_tags = target.checked;
   else if (classes.contains("step-json-schema")) {
     const text = target.value.trim();
@@ -1383,20 +1640,35 @@ function bind() {
       .split(",")
       .map((ext) => ext.trim())
       .filter(Boolean);
-    $("#ingest-output").textContent = "ingesting…";
+    const output = $("#ingest-output");
+    output.textContent = "ingesting…";
     try {
-      const items = await api("/api/media/ingest", {
+      // The job form reports skipped files (unreadable/vanished) instead of
+      // failing the whole batch.
+      const job = await api("/api/ingest", {
         method: "POST",
         body: JSON.stringify({
           paths: [path],
           recursive: $("#ingest-recursive").checked,
           extensions: extensions.length ? extensions : null,
+          caption: false,
         }),
       });
-      $("#ingest-output").textContent = `ingested ${items.length} file(s)`;
-      loadDashboard();
+      const finished = await pollJob(job.id, {
+        isAlive: () => true,
+        onUpdate: (current) => {
+          const done = (current.done || 0) + (current.failed || 0);
+          if (current.total) output.textContent = `ingesting… ${done}/${current.total}`;
+        },
+      });
+      const result = finished.result || {};
+      const lines = [`ingested ${result.media ?? 0} file(s)`];
+      if (finished.status !== "done" && finished.error) lines.push(`error: ${finished.error}`);
+      for (const message of result.errors || []) lines.push(`skipped ${message}`);
+      output.textContent = lines.join("\n");
+      await loadDashboard();
     } catch (error) {
-      $("#ingest-output").textContent = `error: ${error.message}`;
+      output.textContent = `error: ${error.message}`;
     }
   });
 
@@ -1406,6 +1678,51 @@ function bind() {
     bind._timer = setTimeout(loadMedia, 250);
   });
   $("#media-status").addEventListener("change", loadMedia);
+  $("#media-captions").addEventListener("change", loadMedia);
+  $("#media-scenes").addEventListener("change", loadMedia);
+  $("#media-caption-query").addEventListener("input", () => {
+    clearTimeout(bind._captionTimer);
+    bind._captionTimer = setTimeout(loadMedia, 300);
+  });
+  $("#media-tag").addEventListener("change", loadMedia);
+  $("#media-tag-extra").addEventListener("change", loadMedia);
+  $("#media-tag-mode").addEventListener("change", loadMedia);
+  $("#media-select-all").addEventListener("change", (event) => {
+    for (const item of state.media) {
+      if (event.target.checked) state.selected.add(item.id);
+      else state.selected.delete(item.id);
+    }
+    loadMedia();
+  });
+  $("#bulk-recaption").addEventListener("click", () => {
+    const ids = [...state.selected];
+    if (ids.length) startBulkRecaption("media_ids", ids, `re-captioning ${ids.length} media…`);
+  });
+  $("#bulk-missing").addEventListener("click", () =>
+    startBulkRecaption("missing_captions", null, "captioning media without captions…")
+  );
+  $("#bulk-all").addEventListener("click", () =>
+    startBulkRecaption("all", null, "re-captioning everything…")
+  );
+  $("#bulk-prepare-selected").addEventListener("click", () => {
+    const ids = [...state.selected];
+    if (ids.length) {
+      startBulkPrepare("media_ids", {
+        force: true,
+        mediaIds: ids,
+        label: `detecting scenes in ${ids.length} media…`,
+      });
+    }
+  });
+  $("#bulk-prepare-missing").addEventListener("click", () =>
+    startBulkPrepare("missing_scenes", { label: "detecting scenes…" })
+  );
+  $("#bulk-prepare-all").addEventListener("click", () =>
+    startBulkPrepare("all", { force: true, label: "re-detecting all scenes…" })
+  );
+  $("#bulk-stop").addEventListener("click", () => {
+    if (state.bulkJob) cancelJob(state.bulkJob.id);
+  });
 
   $("#media-back").addEventListener("click", () => {
     location.hash = "#/dashboard";

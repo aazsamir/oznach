@@ -121,6 +121,8 @@ button, .button { cursor: pointer; text-decoration: none; display: inline-block;
 button:hover, .button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); color: #0b0e14; border-color: var(--accent); font-weight: 600; }
 button.danger { color: var(--danger); border-color: #4a2a2a; }
+button.ghost { background: transparent; color: var(--muted); font-size: 13px; padding: 5px 9px; }
+button.ghost:hover { color: var(--text); }
 button:disabled { opacity: .5; cursor: not-allowed; }
 
 .check { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
@@ -156,6 +158,12 @@ textarea {
   background: var(--bg-soft);
 }
 .media-row:hover { border-color: var(--accent); }
+.media-row.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg-soft)); }
+.media-row input[type="checkbox"] { flex: 0 0 auto; accent-color: var(--accent); }
+
+.media-filters { margin-bottom: 10px; }
+.bulk-bar { flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 12px; }
+.bulk-bar #media-selection { min-width: 90px; }
 .media-row .thumb {
   width: 64px;
   height: 48px;

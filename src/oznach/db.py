@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +33,7 @@ from .schemas import (
     SceneTag,
     Stats,
     Tag,
+    TagUpdate,
     TagUpsert,
 )
 
@@ -118,6 +119,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     done INTEGER NOT NULL DEFAULT 0,
     failed INTEGER NOT NULL DEFAULT 0,
     error TEXT,
+    result TEXT,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     started_at TEXT,
@@ -212,10 +214,15 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         params = json.loads(row["params"] or "{}")
     except json.JSONDecodeError:
         params = {}
+    try:
+        result = json.loads(row["result"] or "null")
+    except (json.JSONDecodeError, KeyError):
+        result = None
     return Job(
         id=row["id"],
         kind=JobKind(row["kind"]),
         params=params,
+        result=result if isinstance(result, dict) else None,
         status=JobStatus(row["status"]),
         total=row["total"],
         done=row["done"],
@@ -313,6 +320,7 @@ class Database:
                 (str(SCHEMA_VERSION),),
             )
         self._ensure_column("captions", "finish_reason", "TEXT")
+        self._ensure_column("jobs", "result", "TEXT")
 
     # -- meta --------------------------------------------------------------
     def get_meta(self, key: str, default: str | None = None) -> str | None:
@@ -414,6 +422,26 @@ class Database:
                     (tag.name, tag.category, tag.description, int(tag.enabled)),
                 )
         return len(tags)
+
+    def update_tag(self, tag_id: int, patch: TagUpdate) -> Tag | None:
+        """Patch the fields that were actually sent (``PUT``/``PATCH``)."""
+
+        assignments: list[str] = []
+        params: list[Any] = []
+        for column in ("name", "category", "description", "enabled"):
+            if column not in patch.model_fields_set:
+                continue
+            value = getattr(patch, column)
+            assignments.append(f"{column} = ?")
+            params.append(int(bool(value)) if column == "enabled" else value)
+        if not assignments:
+            return self.get_tag(tag_id)
+        params.append(tag_id)
+        try:
+            self._execute(f"UPDATE tags SET {', '.join(assignments)} WHERE id = ?", params)
+        except sqlite3.IntegrityError:
+            raise ValueError("another tag already uses that name") from None
+        return self.get_tag(tag_id)
 
     def delete_tag(self, tag_id: int) -> bool:
         cursor = self._execute("DELETE FROM tags WHERE id = ?", (tag_id,))
@@ -558,23 +586,21 @@ class Database:
         row = self._query_one("SELECT * FROM media WHERE path = ?", (path,))
         return _row_to_media(row) if row else None
 
-    def list_media(
-        self,
+    @staticmethod
+    def _media_clauses(
         *,
         status: MediaStatus | None = None,
         kind: MediaKind | None = None,
         query: str | None = None,
-        limit: int = 100,
-        offset: int = 0,
         ids: list[int] | None = None,
-    ) -> list[MediaItem]:
-        sql = (
-            "SELECT m.*, "
-            "(SELECT COUNT(*) FROM scenes s WHERE s.media_id = m.id) AS scene_count, "
-            "(SELECT COUNT(*) FROM scenes s JOIN captions c ON c.scene_id = s.id "
-            " WHERE s.media_id = m.id) AS caption_count "
-            "FROM media m"
-        )
+        has_captions: bool | None = None,
+        has_scenes: bool | None = None,
+        caption_query: str | None = None,
+        tags: Sequence[str] | None = None,
+        tag_mode: str = "all",
+    ) -> tuple[list[str], list[Any]]:
+        """WHERE clauses shared by the media list and the bulk-target query."""
+
         clauses: list[str] = []
         params: list[Any] = []
         if status is not None:
@@ -590,11 +616,105 @@ class Database:
             placeholders = ",".join("?" for _ in ids)
             clauses.append(f"m.id IN ({placeholders})")
             params.extend(ids)
+        if has_scenes is not None:
+            scenes = "EXISTS (SELECT 1 FROM scenes s WHERE s.media_id = m.id)"
+            clauses.append(scenes if has_scenes else f"NOT {scenes}")
+        if has_captions is not None:
+            exists = (
+                "EXISTS (SELECT 1 FROM scenes s JOIN captions c ON c.scene_id = s.id "
+                "WHERE s.media_id = m.id)"
+            )
+            clauses.append(exists if has_captions else f"NOT {exists}")
+        if caption_query:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM scenes s JOIN captions c ON c.scene_id = s.id "
+                "WHERE s.media_id = m.id AND c.text LIKE ?)"
+            )
+            params.append(f"%{caption_query}%")
+        names = [name.strip().lower().replace(" ", "_") for name in (tags or []) if name.strip()]
+        if names:
+            tag_exists = (
+                "EXISTS (SELECT 1 FROM scenes s JOIN scene_tags st ON st.scene_id = s.id "
+                "JOIN tags t ON t.id = st.tag_id WHERE s.media_id = m.id AND t.name {})"
+            )
+            if tag_mode == "any":
+                placeholders = ",".join("?" for _ in names)
+                clauses.append(tag_exists.format(f"IN ({placeholders})"))
+                params.extend(names)
+            else:
+                for name in names:
+                    clauses.append(tag_exists.format("= ?"))
+                    params.append(name)
+        return clauses, params
+
+    def list_media(
+        self,
+        *,
+        status: MediaStatus | None = None,
+        kind: MediaKind | None = None,
+        query: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        ids: list[int] | None = None,
+        has_captions: bool | None = None,
+        has_scenes: bool | None = None,
+        caption_query: str | None = None,
+        tags: Sequence[str] | None = None,
+        tag_mode: str = "all",
+    ) -> list[MediaItem]:
+        sql = (
+            "SELECT m.*, "
+            "(SELECT COUNT(*) FROM scenes s WHERE s.media_id = m.id) AS scene_count, "
+            "(SELECT COUNT(*) FROM scenes s JOIN captions c ON c.scene_id = s.id "
+            " WHERE s.media_id = m.id) AS caption_count "
+            "FROM media m"
+        )
+        clauses, params = self._media_clauses(
+            status=status,
+            kind=kind,
+            query=query,
+            ids=ids,
+            has_captions=has_captions,
+            has_scenes=has_scenes,
+            caption_query=caption_query,
+            tags=tags,
+            tag_mode=tag_mode,
+        )
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY m.id LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         return [_row_to_media(row) for row in self._query(sql, params)]
+
+    def media_ids_for(
+        self,
+        *,
+        status: MediaStatus | None = None,
+        kind: MediaKind | None = None,
+        query: str | None = None,
+        has_captions: bool | None = None,
+        has_scenes: bool | None = None,
+        caption_query: str | None = None,
+        tags: Sequence[str] | None = None,
+        tag_mode: str = "all",
+    ) -> list[int]:
+        """Every matching media id, unbounded (used to target bulk jobs)."""
+
+        clauses, params = self._media_clauses(
+            status=status,
+            kind=kind,
+            query=query,
+            has_captions=has_captions,
+            has_scenes=has_scenes,
+            caption_query=caption_query,
+            tags=tags,
+            tag_mode=tag_mode,
+        )
+        sql = "SELECT m.id FROM media m"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY m.id"
+        return [int(row["id"]) for row in self._query(sql, params)]
 
     def set_media_status(
         self, media_id: int, status: MediaStatus, error: str | None = None
@@ -824,6 +944,7 @@ class Database:
         done: int | None = None,
         failed: int | None = None,
         error: str | None = None,
+        result: dict[str, Any] | None = None,
         cancel_requested: bool | None = None,
         started: bool = False,
         finished: bool = False,
@@ -845,6 +966,9 @@ class Database:
         if error is not None:
             assignments.append("error = ?")
             params.append(error)
+        if result is not None:
+            assignments.append("result = ?")
+            params.append(json.dumps(result))
         if cancel_requested is not None:
             assignments.append("cancel_requested = ?")
             params.append(int(cancel_requested))

@@ -7,7 +7,7 @@ from oznach.db import Database
 from oznach.jobs import JobManager
 from oznach.llamacpp import ChatResult
 from oznach.runner import PipelineRunner
-from oznach.schemas import ImageCaptionStep, JobKind, JobStatus, Pipeline
+from oznach.schemas import ImageCaptionStep, JobKind, JobStatus, MediaKind, Pipeline
 from tests.conftest import FakeClient, make_settings, requires_ffmpeg
 
 
@@ -27,6 +27,51 @@ def _factory(client: FakeClient):
 
 
 @requires_ffmpeg
+def test_jobs_are_capped_by_max_concurrent_jobs(tmp_path: Path):
+    """Only ``max_concurrent_jobs`` jobs run at once; the rest stay queued."""
+
+    from dataclasses import replace
+
+    settings = replace(make_settings(tmp_path), max_concurrent_jobs=1)
+    settings.ensure_dirs()
+    db = Database(settings.resolved_db_path)
+    manager = JobManager(db, settings)
+    seen_max = 0
+    running = 0
+
+    class SlowRunner:
+        def __init__(self, db, settings, on_progress=None):
+            pass
+
+        @property
+        def cancelled(self):
+            return False
+
+        async def run_media(self, media_id, options=None):
+            nonlocal running, seen_max
+            running += 1
+            seen_max = max(seen_max, running)
+            await asyncio.sleep(0.05)
+            running -= 1
+
+    manager.runner_factory = SlowRunner
+    item, _created = db.upsert_media(str(tmp_path / "x.mp4"), MediaKind.VIDEO, size=1, mtime=0.0)
+    media_id = item.id
+
+    async def scenario():
+        first = await manager.submit(JobKind.RUN, {"media_ids": [media_id]})
+        second = await manager.submit(JobKind.RUN, {"media_ids": [media_id]})
+        await manager.wait(first.id)
+        await manager.wait(second.id)
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert seen_max == 1
+    assert db.get_job(first.id).status is JobStatus.DONE
+    assert db.get_job(second.id).status is JobStatus.DONE
+    db.close()
+
+
 async def test_run_job(tmp_path: Path, image_file: Path):
     settings, db = _setup(tmp_path)
     client = FakeClient()

@@ -8,14 +8,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,7 +29,9 @@ from .jobs import JobManager
 from .llamacpp import LlamaClient, LlamaError
 from .runner import PipelineRunner
 from .schemas import (
+    CaptionJobRequest,
     ExportRow,
+    IngestJobRequest,
     IngestRequest,
     Job,
     JobKind,
@@ -39,12 +45,25 @@ from .schemas import (
     Stats,
     Tag,
     TagBulkUpsert,
+    TagUpdate,
     TagUpsert,
 )
 
 log = logging.getLogger(__name__)
+access_log = logging.getLogger("oznach.access")
 
 WEB_DIR = Path(__file__).parent / "web"
+
+# Endpoints that stay reachable without a token: liveness probes and the schema
+# are useful to orchestration and to clients that only read the API contract.
+PUBLIC_PATHS = {"/api/health", "/api/healthz", "/api/schema.json", "/openapi.json"}
+
+
+def app_version() -> str:
+    try:
+        return package_version("oznach")
+    except PackageNotFoundError:  # pragma: no cover - running from a source tree
+        return "0.1.0"
 
 
 class JobCreate(BaseModel):
@@ -57,6 +76,23 @@ class CaptionRequest(BaseModel):
 
     step_ids: list[str] | None = None
     force: bool = False
+
+
+class PrepareRequest(BaseModel):
+    """Targets for scene detection without captioning."""
+
+    scope: str = Field(default="missing_scenes", pattern="^(all|missing_scenes|media_ids)$")
+    media_ids: list[int] | None = None
+    force: bool = False
+
+
+class RecaptionRequest(BaseModel):
+    """Targets for a dashboard-wide re-caption run."""
+
+    scope: str = Field(default="all", pattern="^(all|missing_captions|media_ids)$")
+    media_ids: list[int] | None = None
+    force: bool = True
+    step_ids: list[str] | None = None
 
 
 class AppState:
@@ -94,30 +130,108 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="oznach",
-        version="0.1.0",
+        version=app_version(),
         description="Local-first AI captioning for images and videos.",
         lifespan=lifespan,
     )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type"],
+            allow_credentials=False,
+        )
+
+    @app.middleware("http")
+    async def request_log(request: Request, call_next: Any) -> Any:
+        started = time.monotonic()
+        response = await call_next(request)
+        if settings.access_log:
+            access_log.info(
+                "%s %s -> %s (%.1f ms)",
+                request.method,
+                request.url.path,
+                response.status_code,
+                (time.monotonic() - started) * 1000,
+            )
+        return response
+
+    @app.middleware("http")
+    async def require_token(request: Request, call_next: Any) -> Any:
+        """Bearer-token guard for ``/api/*`` when ``api_token`` is configured."""
+
+        if (
+            settings.api_token
+            and request.method != "OPTIONS"  # CORS preflight carries no token
+            and request.url.path not in PUBLIC_PATHS
+        ):
+            supplied = _bearer_token(request)
+            if not supplied or not secrets.compare_digest(supplied, settings.api_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "missing or invalid API token"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return await call_next(request)
 
     def get_state(request: Request) -> AppState:
         return request.app.state.oz
 
+    def _bearer_token(request: Request) -> str | None:
+        header = request.headers.get("authorization", "")
+        scheme, _, value = header.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            return value.strip()
+        # Convenience for curl/scripts that would rather not build the header.
+        return request.headers.get("x-api-token")
+
+    def _check_paths(paths: list[str], state: AppState) -> None:
+        for raw in paths:
+            path = Path(raw).expanduser()
+            if not state.settings.is_path_allowed(path):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"path not allowed by configuration: {path}",
+                )
+
     # -- health / config ---------------------------------------------------
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        return {"status": "ok", "version": app.version}
+    def health(state: AppState = Depends(get_state)) -> JSONResponse:
+        """Liveness + readiness: checks the database is queryable."""
+
+        payload: dict[str, Any] = {"status": "ok", "version": app.version}
+        try:
+            state.db.stats()
+        except Exception as exc:  # pragma: no cover - only on a broken database
+            log.exception("health check failed")
+            payload.update({"status": "error", "database": str(exc)})
+            return JSONResponse(status_code=503, content=payload)
+        return JSONResponse(content=payload)
+
+    @app.get("/api/healthz", include_in_schema=False)
+    def health_plain(state: AppState = Depends(get_state)) -> PlainTextResponse:
+        """Bare ``ok``/``error`` for ``HEALTHCHECK``-style probes."""
+
+        try:
+            state.db.stats()
+        except Exception:  # pragma: no cover - only on a broken database
+            return PlainTextResponse("error", status_code=503)
+        return PlainTextResponse("ok")
 
     @app.get("/api/config")
     def get_config(state: AppState = Depends(get_state)) -> dict[str, Any]:
         data = state.settings.to_dict()
-        data.pop("llm_api_key", None)
+        for secret in ("llm_api_key", "api_token"):
+            if data.get(secret):
+                data[secret] = "***"
         return data
+
+    @app.get("/api/schema.json", include_in_schema=False)
+    def openapi_schema() -> JSONResponse:
+        """The OpenAPI document (same payload as FastAPI's ``/openapi.json``)."""
+
+        return JSONResponse(app.openapi())
 
     @app.get("/api/stats", response_model=Stats)
     def get_stats(state: AppState = Depends(get_state)) -> Stats:
@@ -181,6 +295,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def upsert_one_tag(body: TagUpsert, state: AppState = Depends(get_state)) -> Tag:
         return state.db.upsert_tag(body)
 
+    @app.get("/api/tags/{tag_id}", response_model=Tag)
+    def get_tag(tag_id: int, state: AppState = Depends(get_state)) -> Tag:
+        tag = state.db.get_tag(tag_id)
+        if tag is None:
+            raise HTTPException(status_code=404, detail="tag not found")
+        return tag
+
+    @app.put("/api/tags/{tag_id}", response_model=Tag)
+    @app.patch("/api/tags/{tag_id}", response_model=Tag)
+    def update_tag(tag_id: int, body: TagUpdate, state: AppState = Depends(get_state)) -> Tag:
+        if state.db.get_tag(tag_id) is None:
+            raise HTTPException(status_code=404, detail="tag not found")
+        try:
+            tag = state.db.update_tag(tag_id, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if tag is None:  # pragma: no cover - deleted mid-request
+            raise HTTPException(status_code=404, detail="tag not found")
+        return tag
+
     @app.delete("/api/tags/{tag_id}")
     def delete_tag(tag_id: int, state: AppState = Depends(get_state)) -> dict[str, bool]:
         if not state.db.delete_tag(tag_id):
@@ -193,16 +327,109 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status: MediaStatus | None = None,
         kind: MediaKind | None = None,
         query: str | None = None,
+        has_captions: bool | None = Query(
+            default=None, description="true = at least one caption, false = none yet"
+        ),
+        has_scenes: bool | None = Query(
+            default=None, description="true = scenes detected already, false = not yet"
+        ),
+        caption_query: str | None = Query(
+            default=None, description="text that must appear in one of the captions"
+        ),
+        tag: list[str] | None = Query(default=None, description="repeatable tag name filter"),
+        tag_mode: str = Query(default="all", pattern="^(all|any)$"),
         limit: int = Query(default=100, ge=1, le=10000),
         offset: int = Query(default=0, ge=0),
         state: AppState = Depends(get_state),
     ) -> list[MediaItem]:
         return state.db.list_media(
-            status=status, kind=kind, query=query, limit=limit, offset=offset
+            status=status,
+            kind=kind,
+            query=query,
+            has_captions=has_captions,
+            has_scenes=has_scenes,
+            caption_query=caption_query,
+            tags=tag,
+            tag_mode=tag_mode,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.post("/api/media/prepare", response_model=Job, status_code=202)
+    async def prepare_media_batch(
+        body: PrepareRequest, state: AppState = Depends(get_state)
+    ) -> Job:
+        """Queue scene detection (and keyframes) for a selection, without captioning.
+
+        ``scope`` is ``missing_scenes`` (the default: only media without scenes),
+        ``all`` (re-detect everything; combine with ``force``), or an explicit
+        ``media_ids`` list. Poll ``GET /api/jobs/{id}``; the finished job's
+        ``result`` lists the media and how many scenes each ended up with.
+        """
+
+        if body.scope == "media_ids":
+            ids = list(dict.fromkeys(body.media_ids or []))
+            if not ids:
+                raise HTTPException(status_code=422, detail="media_ids is required for this scope")
+            missing = [media_id for media_id in ids if state.db.get_media(media_id) is None]
+            if missing:
+                raise HTTPException(status_code=404, detail=f"media not found: {missing[:5]}")
+        elif body.scope == "missing_scenes":
+            ids = state.db.media_ids_for(has_scenes=False)
+        else:
+            ids = state.db.media_ids_for()
+        if not ids:
+            raise HTTPException(status_code=409, detail="nothing to prepare")
+        return await state.jobs.submit(
+            JobKind.PREPARE,
+            {"media_ids": ids, "force": body.force},
+        )
+
+    @app.post("/api/media/recaption", response_model=Job, status_code=202)
+    async def recaption_media(body: RecaptionRequest, state: AppState = Depends(get_state)) -> Job:
+        """Queue one job that re-captions a whole selection.
+
+        ``scope`` picks the target set on the server: every media item, only
+        those with no captions yet, or an explicit ``media_ids`` list — so the
+        dashboard does not have to page through thousands of ids. Poll
+        ``GET /api/jobs/{id}`` for progress; the job's ``result`` lists the media
+        ids and caption counts when it finishes.
+        """
+
+        if body.scope == "media_ids":
+            ids = list(dict.fromkeys(body.media_ids or []))
+            if not ids:
+                raise HTTPException(status_code=422, detail="media_ids is required for this scope")
+            missing = [media_id for media_id in ids if state.db.get_media(media_id) is None]
+            if missing:
+                raise HTTPException(status_code=404, detail=f"media not found: {missing[:5]}")
+        elif body.scope == "missing_captions":
+            ids = state.db.media_ids_for(has_captions=False)
+        else:
+            ids = state.db.media_ids_for()
+        if not ids:
+            raise HTTPException(status_code=409, detail="nothing to caption")
+        return await state.jobs.submit(
+            JobKind.RUN,
+            {
+                "media_ids": ids,
+                "force": body.force,
+                "step_ids": body.step_ids,
+            },
         )
 
     @app.post("/api/media/ingest", response_model=list[MediaItem])
-    def ingest_media(body: IngestRequest, state: AppState = Depends(get_state)) -> list[MediaItem]:
+    def ingest_media(
+        body: IngestRequest,
+        response: Response,
+        state: AppState = Depends(get_state),
+    ) -> list[MediaItem]:
+        """Ingest synchronously; files that fail are skipped and reported.
+
+        ``X-Oznach-Skipped`` carries the count (the job variant in
+        ``POST /api/ingest`` lists the reasons in ``result.errors``).
+        """
+
         for raw in body.paths:
             path = Path(raw).expanduser()
             if not state.settings.is_path_allowed(path):
@@ -212,9 +439,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         runner = PipelineRunner(state.db, state.settings)
         try:
-            return runner.ingest(body.paths, recursive=body.recursive, extensions=body.extensions)
+            items = runner.ingest(body.paths, recursive=body.recursive, extensions=body.extensions)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if runner.ingest_errors:
+            response.headers["X-Oznach-Skipped"] = str(len(runner.ingest_errors))
+            for message in runner.ingest_errors:
+                log.warning("skipped %s", message)
+        return items
+
+    @app.post("/api/ingest", response_model=Job, status_code=202)
+    async def ingest_job(body: IngestJobRequest, state: AppState = Depends(get_state)) -> Job:
+        """Ingest files or directories in the background.
+
+        Returns a job id immediately: poll ``GET /api/jobs/{id}``. With
+        ``caption: true`` the same job detects scenes and captions everything it
+        ingested, so one request is enough for "put this in and describe it".
+        ``result.media_ids`` lists what was created once the job is done.
+        """
+
+        _check_paths(body.paths, state)
+        return await state.jobs.submit(
+            JobKind.INGEST,
+            {
+                "paths": body.paths,
+                "recursive": body.recursive,
+                "extensions": body.extensions,
+                "prepare": body.prepare,
+                "caption": body.caption,
+                "force": body.force,
+                "step_ids": body.step_ids,
+            },
+        )
+
+    @app.post("/api/caption", response_model=Job, status_code=202)
+    async def caption_job(body: CaptionJobRequest, state: AppState = Depends(get_state)) -> Job:
+        """Caption one file, given a path or an already ingested media id.
+
+        With ``path`` the job also ingests (and prepares) the file, so a single
+        call covers a file that oznach has never seen. Poll
+        ``GET /api/jobs/{id}``; ``result`` carries the media ids and caption
+        counts, and ``GET /api/media/{id}`` returns the captions themselves.
+        """
+
+        if body.media_id is not None:
+            if state.db.get_media(body.media_id) is None:
+                raise HTTPException(status_code=404, detail="media not found")
+            return await state.jobs.submit(
+                JobKind.CAPTION,
+                {
+                    "media_id": body.media_id,
+                    "force": body.force,
+                    "step_ids": body.step_ids,
+                },
+            )
+        assert body.path is not None
+        _check_paths([body.path], state)
+        return await state.jobs.submit(
+            JobKind.INGEST,
+            {
+                "paths": [body.path],
+                "recursive": False,
+                "extensions": None,
+                "prepare": body.prepare,
+                "caption": True,
+                "force": body.force,
+                "step_ids": body.step_ids,
+            },
+        )
 
     @app.get("/api/media/{media_id}", response_model=MediaDetail)
     def get_media(media_id: int, state: AppState = Depends(get_state)) -> MediaDetail:
@@ -364,6 +656,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- jobs --------------------------------------------------------------
     @app.post("/api/jobs", response_model=Job)
     async def create_job(body: JobCreate, state: AppState = Depends(get_state)) -> Job:
+        paths = body.params.get("paths")
+        if isinstance(paths, list):
+            _check_paths([str(path) for path in paths], state)
         return await state.jobs.submit(body.kind, body.params)
 
     @app.get("/api/jobs", response_model=list[Job])

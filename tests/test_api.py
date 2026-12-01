@@ -26,10 +26,50 @@ def test_health(client: TestClient):
     assert response.json()["status"] == "ok"
 
 
-def test_config_hides_api_key(client: TestClient):
+def test_config_masks_secrets(client: TestClient):
     response = client.get("/api/config")
     assert response.status_code == 200
-    assert "llm_api_key" not in response.json()
+    assert response.json()["llm_api_key"] == "***"
+    assert response.json()["api_token"] is None
+
+
+def test_api_token_is_enforced(tmp_path: Path):
+    from dataclasses import replace
+
+    settings = replace(make_settings(tmp_path), api_token="s3cret")
+    settings.ensure_dirs()
+    with TestClient(create_app(settings)) as guarded:
+        # Health and the schema stay open for probes and API clients.
+        assert guarded.get("/api/health").status_code == 200
+        assert guarded.get("/api/schema.json").status_code == 200
+        assert guarded.get("/api/stats").status_code == 401
+        assert (
+            guarded.get("/api/stats", headers={"Authorization": "Bearer nope"}).status_code == 401
+        )
+
+        token = {"Authorization": "Bearer s3cret"}
+        assert guarded.get("/api/stats", headers=token).status_code == 200
+        # Scripts can use the simpler header too.
+        assert guarded.get("/api/stats", headers={"X-API-Token": "s3cret"}).status_code == 200
+        assert guarded.get("/api/config", headers=token).json()["api_token"] == "***"
+
+
+def test_cors_origins_are_configurable(tmp_path: Path):
+    from dataclasses import replace
+
+    settings = replace(make_settings(tmp_path), cors_origins=("https://ui.example.com",))
+    settings.ensure_dirs()
+    with TestClient(create_app(settings)) as app_client:
+        response = app_client.get("/api/health", headers={"Origin": "https://ui.example.com"})
+        assert response.headers["access-control-allow-origin"] == "https://ui.example.com"
+        other = app_client.get("/api/health", headers={"Origin": "https://nope.example"})
+        assert "access-control-allow-origin" not in other.headers
+
+
+def test_healthz(client: TestClient):
+    response = client.get("/api/healthz")
+    assert response.status_code == 200
+    assert response.text.strip() == "ok"
 
 
 def test_stats(client: TestClient):
@@ -52,6 +92,20 @@ def test_pipeline_crud(client: TestClient):
     response = client.post("/api/pipeline/reset")
     assert response.status_code == 200
     assert response.json()["steps"][0]["id"] != "solo"
+
+
+def test_openapi_schema_available(client: TestClient):
+    response = client.get("/api/schema.json")
+    assert response.status_code == 200
+    document = response.json()
+    assert document["info"]["title"] == "oznach"
+    paths = document["paths"]
+    # The endpoints clients need are all in there.
+    for path in ("/api/ingest", "/api/caption", "/api/jobs/{job_id}", "/api/tags/{tag_id}"):
+        assert path in paths
+    assert response.headers["content-type"].startswith("application/json")
+    # Same document as FastAPI's default location.
+    assert client.get("/openapi.json").json()["paths"].keys() == paths.keys()
 
 
 def test_pipeline_schema(client: TestClient):
@@ -91,6 +145,373 @@ def test_tags_bulk(client: TestClient):
     response = client.post("/api/tags", json=payload)
     assert response.status_code == 200
     assert [tag["name"] for tag in response.json()] == ["a_tag", "b_tag"]
+
+
+def test_tag_read_and_update(client: TestClient):
+    tag_id = client.post("/api/tags/one", json={"name": "crud_tag"}).json()["id"]
+
+    response = client.get(f"/api/tags/{tag_id}")
+    assert response.status_code == 200
+    assert response.json()["name"] == "crud_tag"
+
+    response = client.put(f"/api/tags/{tag_id}", json={"name": "crud_tag2", "enabled": False})
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": tag_id,
+        "name": "crud_tag2",
+        "category": None,
+        "description": None,
+        "enabled": False,
+    }
+
+    # PATCH is an alias, and partial updates leave other fields alone.
+    response = client.patch(f"/api/tags/{tag_id}", json={"description": "hello"})
+    assert response.json()["description"] == "hello"
+    assert response.json()["enabled"] is False
+
+    assert client.get("/api/tags/9999").status_code == 404
+    assert client.put("/api/tags/9999", json={"name": "x"}).status_code == 404
+    client.post("/api/tags/one", json={"name": "other_tag"})
+    assert client.put(f"/api/tags/{tag_id}", json={"name": "other_tag"}).status_code == 409
+
+
+def stub_runner(monkeypatch, client: TestClient) -> None:
+    """Swap the LLM client used by background jobs for a canned one."""
+
+    from oznach.llamacpp import ChatResult
+    from oznach.runner import PipelineRunner
+
+    class StubClient:
+        async def chat(self, messages, **kwargs):
+            if kwargs.get("json_schema") is not None:  # tag step
+                return ChatResult(text='{"tags": ["bedroom"]}')
+            return ChatResult(text="stub caption")
+
+        async def close(self):
+            pass
+
+    def factory(db, settings, on_progress=None):
+        return PipelineRunner(db, settings, client=StubClient(), on_progress=on_progress)
+
+    monkeypatch.setattr(client.app.state.oz.jobs, "runner_factory", factory)
+    pipeline = Pipeline(steps=[ImageCaptionStep(id="describe", prompt="x")])
+    client.put("/api/pipeline", json=pipeline.model_dump(mode="json"))
+
+
+@requires_ffmpeg
+def test_ingest_job_returns_id_and_result(client: TestClient, image_file: Path):
+    response = client.post("/api/ingest", json={"paths": [str(image_file)]})
+    assert response.status_code == 202
+    job = response.json()
+    assert job["kind"] == "ingest"
+    assert job["result"] is None
+
+    finished = wait_for_job(client, job["id"])
+    assert finished["status"] == "done"
+    assert finished["result"]["media"] == 1
+    media_id = finished["result"]["media_ids"][0]
+    # prepare defaults to true, so a scene already exists.
+    assert client.get(f"/api/media/{media_id}").json()["scene_count"] == 1
+
+
+@requires_ffmpeg
+def test_ingest_and_caption_in_one_request(client: TestClient, image_file: Path, monkeypatch):
+    stub_runner(monkeypatch, client)
+    response = client.post(
+        "/api/ingest",
+        json={"paths": [str(image_file)], "prepare": True, "caption": True},
+    )
+    assert response.status_code == 202
+    finished = wait_for_job(client, response.json()["id"])
+    assert finished["status"] == "done"
+    assert finished["result"]["media"] == 1
+    assert finished["result"]["captions"] == 1
+
+    media_id = finished["result"]["media_ids"][0]
+    detail = client.get(f"/api/media/{media_id}").json()
+    scene_id = detail["scenes"][0]["id"]
+    captions = client.get(f"/api/scenes/{scene_id}").json()["captions"]
+    assert [caption["text"] for caption in captions] == ["stub caption"]
+
+
+@requires_ffmpeg
+def test_caption_job_by_path_ingests_first(client: TestClient, image_file: Path, monkeypatch):
+    stub_runner(monkeypatch, client)
+    response = client.post("/api/caption", json={"path": str(image_file)})
+    assert response.status_code == 202
+    assert response.json()["kind"] == "ingest"
+
+    finished = wait_for_job(client, response.json()["id"])
+    assert finished["status"] == "done"
+    assert finished["result"]["captions"] == 1
+
+
+@requires_ffmpeg
+def test_caption_job_by_media_id(client: TestClient, image_file: Path, monkeypatch):
+    stub_runner(monkeypatch, client)
+    media_id = client.post("/api/media/ingest", json={"paths": [str(image_file)]}).json()[0]["id"]
+    response = client.post("/api/caption", json={"media_id": media_id})
+    assert response.status_code == 202
+    assert response.json()["kind"] == "caption"
+    finished = wait_for_job(client, response.json()["id"])
+    assert finished["status"] == "done"
+
+    assert client.post("/api/caption", json={"media_id": 999}).status_code == 404
+    # Exactly one of path/media_id is required.
+    assert client.post("/api/caption", json={}).status_code == 422
+    assert client.post("/api/caption", json={"path": "x", "media_id": 1}).status_code == 422
+
+
+@requires_ffmpeg
+def test_ingest_job_path_not_allowed(tmp_path: Path):
+    from dataclasses import replace
+
+    settings = replace(make_settings(tmp_path), allowed_roots=(tmp_path / "allowed",))
+    settings.ensure_dirs()
+    app = create_app(settings)
+    with TestClient(app) as test_client:
+        response = test_client.post("/api/ingest", json={"paths": [str(tmp_path)]})
+        assert response.status_code == 403
+        response = test_client.post("/api/caption", json={"path": str(tmp_path)})
+        assert response.status_code == 403
+
+
+@requires_ffmpeg
+def test_ingest_job_accepts_a_directory(client: TestClient, tmp_path: Path, image_file: Path):
+    folder = tmp_path / "set"
+    folder.mkdir()
+    (folder / image_file.name).write_bytes(image_file.read_bytes())
+    response = client.post("/api/ingest", json={"paths": [str(folder)]})
+    assert response.status_code == 202
+    finished = wait_for_job(client, response.json()["id"])
+    assert finished["status"] == "done"
+    assert finished["result"]["media"] == 1
+
+
+@requires_ffmpeg
+def test_media_filters_by_captions_and_tags(client: TestClient, image_file: Path, monkeypatch):
+    from oznach.schemas import TagStep
+
+    stub_runner(monkeypatch, client)
+    client.put(
+        "/api/pipeline",
+        json=Pipeline(
+            steps=[
+                ImageCaptionStep(id="describe", prompt="x"),
+                TagStep(
+                    id="tags",
+                    prompt="tags:\n{tag_list}",
+                    max_tags=5,
+                    include_previous_captions=True,
+                ),
+            ]
+        ).model_dump(mode="json"),
+    )
+    client.post("/api/tags/one", json={"name": "bedroom"})
+    captioned = client.post("/api/ingest", json={"paths": [str(image_file)], "caption": True})
+    job = wait_for_job(client, captioned.json()["id"])
+    assert job["status"] == "done"
+    media_id = job["result"]["media_ids"][0]
+
+    # Second media, deliberately never captioned.
+    folder = image_file.parent / "extra"
+    folder.mkdir(exist_ok=True)
+    other = folder / "other.jpg"
+    other.write_bytes(image_file.read_bytes())
+    client.post("/api/media/ingest", json={"paths": [str(other)]})
+
+    assert len(client.get("/api/media").json()) == 2
+    with_captions = client.get("/api/media", params={"has_captions": "true"}).json()
+    assert [item["id"] for item in with_captions] == [media_id]
+    without = client.get("/api/media", params={"has_captions": "false"}).json()
+    assert len(without) == 1 and without[0]["id"] != media_id
+
+    # Caption text search hits the stub caption; a miss returns nothing.
+    hits = client.get("/api/media", params={"caption_query": "stub"}).json()
+    assert [item["id"] for item in hits] == [media_id]
+    assert client.get("/api/media", params={"caption_query": "zzz-none"}).json() == []
+
+    # Tags come from the stub tag step and are filterable, including "any"/"all".
+    tagged = client.get("/api/media", params={"tag": "bedroom"}).json()
+    assert [item["id"] for item in tagged] == [media_id]
+    assert client.get("/api/media", params=[("tag", "bedroom"), ("tag", "nope")]).json() == []
+    assert [
+        item["id"]
+        for item in client.get(
+            "/api/media", params=[("tag", "bedroom"), ("tag", "nope"), ("tag_mode", "any")]
+        ).json()
+    ] == [media_id]
+
+
+@requires_ffmpeg
+def test_bulk_prepare_without_captioning(client: TestClient, image_file: Path, monkeypatch):
+    stub_runner(monkeypatch, client)
+    first = client.post("/api/media/ingest", json={"paths": [str(image_file)]}).json()[0]
+    folder = image_file.parent / "prep"
+    folder.mkdir(exist_ok=True)
+    second_file = folder / "second.jpg"
+    second_file.write_bytes(image_file.read_bytes())
+    second = client.post("/api/media/ingest", json={"paths": [str(second_file)]}).json()[0]
+
+    # Nothing has scenes yet, but prepare defaults to true on ingest — force a
+    # clean slate by deleting the scenes through a fresh media item instead.
+    fresh_file = folder / "third.jpg"
+    fresh_file.write_bytes(image_file.read_bytes())
+    fresh = client.post(
+        "/api/media/ingest", json={"paths": [str(fresh_file)], "prepare": False}
+    ).json()
+    assert fresh is not None
+    unplanned = client.get("/api/media", params={"has_scenes": "false"}).json()
+    unplanned_ids = [item["id"] for item in unplanned]
+    assert unplanned_ids, "a media item without scenes is needed for this test"
+
+    response = client.post("/api/media/prepare", json={"scope": "missing_scenes"})
+    assert response.status_code == 202
+    job = response.json()
+    assert job["kind"] == "prepare"
+    assert job["params"]["media_ids"] == unplanned_ids
+    finished = wait_for_job(client, job["id"])
+    assert finished["status"] == "done"
+    assert finished["result"]["media"] == len(unplanned_ids)
+    assert finished["result"]["scenes"] >= len(unplanned_ids)
+    # Preparing does not caption anything.
+    captions = [
+        caption for caption in client.get("/api/media").json() if caption["id"] in unplanned_ids
+    ]
+    assert all(item["caption_count"] == 0 for item in captions)
+
+    # Explicit selection, and the empty/unknown cases.
+    selected = client.post(
+        "/api/media/prepare",
+        json={"scope": "media_ids", "media_ids": [first["id"]], "force": True},
+    )
+    assert selected.status_code == 202
+    assert wait_for_job(client, selected.json()["id"])["status"] == "done"
+    nothing = client.post("/api/media/prepare", json={"scope": "missing_scenes"})
+    assert nothing.status_code == 409
+    empty = client.post("/api/media/prepare", json={"scope": "media_ids", "media_ids": []})
+    assert empty.status_code == 422
+    unknown = client.post("/api/media/prepare", json={"scope": "media_ids", "media_ids": [999]})
+    assert unknown.status_code == 404
+    assert client.post("/api/media/prepare", json={"scope": "nope"}).status_code == 422
+    assert second["id"]  # silence unused warnings
+
+
+@requires_ffmpeg
+def test_bulk_recaption_targets(client: TestClient, image_file: Path, monkeypatch):
+    stub_runner(monkeypatch, client)
+    first = client.post("/api/media/ingest", json={"paths": [str(image_file)]}).json()[0]
+    folder = image_file.parent / "more"
+    folder.mkdir(exist_ok=True)
+    second_file = folder / "second.jpg"
+    second_file.write_bytes(image_file.read_bytes())
+    second = client.post("/api/media/ingest", json={"paths": [str(second_file)]}).json()[0]
+
+    # Explicit selection.
+    response = client.post(
+        "/api/media/recaption", json={"scope": "media_ids", "media_ids": [second["id"]]}
+    )
+    assert response.status_code == 202
+    job = response.json()
+    assert job["kind"] == "run"
+    assert job["params"]["media_ids"] == [second["id"]]
+    finished = wait_for_job(client, job["id"])
+    assert finished["status"] == "done"
+    assert finished["result"]["media_ids"] == [second["id"]]
+
+    # Only the media that still has no captions.
+    response = client.post("/api/media/recaption", json={"scope": "missing_captions"})
+    assert response.status_code == 202
+    job = response.json()
+    assert job["params"]["media_ids"] == [first["id"]]
+    assert wait_for_job(client, job["id"])["status"] == "done"
+
+    # Nothing missing any more.
+    assert (
+        client.post("/api/media/recaption", json={"scope": "missing_captions"}).status_code == 409
+    )
+    # Everything.
+    job = client.post("/api/media/recaption", json={"scope": "all"}).json()
+    assert sorted(job["params"]["media_ids"]) == sorted([first["id"], second["id"]])
+    wait_for_job(client, job["id"])
+    # Validation.
+    empty = client.post("/api/media/recaption", json={"scope": "media_ids", "media_ids": []})
+    assert empty.status_code == 422
+    assert (
+        client.post(
+            "/api/media/recaption", json={"scope": "media_ids", "media_ids": [999]}
+        ).status_code
+        == 404
+    )
+    assert client.post("/api/media/recaption", json={"scope": "nope"}).status_code == 422
+
+
+@requires_ffmpeg
+def test_ingest_skips_a_bad_file(client: TestClient, image_file: Path, monkeypatch):
+    """One unreadable file must not lose the rest of the batch."""
+
+    from oznach import media as media_mod
+
+    folder = tmp_path = image_file.parent / "mixed_ingest"
+    folder.mkdir(exist_ok=True)
+    good = folder / "good.jpg"
+    good.write_bytes(image_file.read_bytes())
+    bad = folder / "bad.jpg"
+    bad.write_bytes(image_file.read_bytes())
+
+    real_probe = media_mod.probe
+
+    def probe(path):
+        if Path(path).name == "bad.jpg":
+            raise OSError("permission denied")
+        return real_probe(path)
+
+    monkeypatch.setattr(media_mod, "probe", probe)
+    response = client.post("/api/ingest", json={"paths": [str(folder)]})
+    assert response.status_code == 202
+    finished = wait_for_job(client, response.json()["id"])
+    # The job still succeeds, the skipped file is reported.
+    assert finished["status"] == "done"
+    assert finished["result"]["media"] == 1
+    assert finished["result"]["errors"]
+    assert "bad.jpg" in finished["result"]["errors"][0]
+    assert [item["path"] for item in client.get("/api/media").json()] == [str(good.resolve())]
+    assert tmp_path  # keep the variable used
+
+
+@requires_ffmpeg
+def test_caption_job_survives_a_broken_media(client: TestClient, image_file: Path, monkeypatch):
+    stub_runner(monkeypatch, client)
+    good = image_file.parent / "fine.jpg"
+    good.write_bytes(image_file.read_bytes())
+    broken = image_file.parent / "broken.jpg"
+    broken.write_bytes(image_file.read_bytes())
+    ids = [
+        item["id"]
+        for item in client.post(
+            "/api/media/ingest", json={"paths": [str(good), str(broken)]}
+        ).json()
+    ]
+    broken_item = next(item for item in client.get("/api/media").json() if "broken" in item["path"])
+    # Unreadable source: the caption step for that media fails, the rest run.
+    broken_item_path = Path(broken_item["path"])
+    broken_item_path.chmod(0o000)
+    try:
+        response = client.post("/api/media/recaption", json={"scope": "all", "force": True})
+        assert response.status_code == 202
+        finished = wait_for_job(client, response.json()["id"])
+    finally:
+        broken_item_path.chmod(0o644)
+
+    # The batch finishes; the broken item is flagged, not fatal.
+    assert finished["status"] == "done"
+    assert finished["failed"] >= 1
+    assert finished["result"]["errors"]
+    # The healthy media is in the summary; the broken one only in errors.
+    assert set(finished["result"]["media_ids"]) <= set(ids)
+    assert len(finished["result"]["media_ids"]) == 1
+    good_item = next(item for item in client.get("/api/media").json() if "fine" in item["path"])
+    assert good_item["caption_count"] >= 1
 
 
 @requires_ffmpeg

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -109,6 +110,53 @@ def test_extract_frame_max_side(image_file: Path, tmp_path: Path):
     media_mod.extract_frame(image_file, 0.0, dest, max_side=32)
     info = media_mod.probe(dest)
     assert info.width <= 32
+
+
+def test_scale_filter_never_upscales():
+    assert media_mod._scale_filter(None, None) is None
+    expression = media_mod._scale_filter(1280, 512000)
+    assert expression is not None
+    # ffmpeg's min() only takes two arguments; the expression must nest them.
+    assert "min(1280," in expression
+    assert "min(iw," in expression
+
+
+def test_scale_tag():
+    assert media_mod.scale_tag(None, None) == ""
+    assert media_mod.scale_tag(1280, None) == "s1280"
+    assert media_mod.scale_tag(None, 512000) == "p512000"
+    assert media_mod.scale_tag(1280, 512000) == "s1280_p512000"
+
+
+@requires_ffmpeg
+def test_resize_image_max_pixels_keeps_aspect(tmp_path: Path):
+    src = tmp_path / "wide.jpg"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=1920x1080:rate=1:duration=1",
+            "-frames:v",
+            "1",
+            "-y",
+            str(src),
+        ],
+        check=True,
+    )
+    dest = tmp_path / "scaled.jpg"
+    media_mod.resize_image(src, dest, max_pixels=512_000)
+    info = media_mod.probe(dest)
+    assert info.width and info.height
+    # Half a megapixel, within one macroblock of rounding.
+    assert info.width * info.height <= 512_000 + 64 * 64
+    assert info.width * info.height > 400_000
+    # 16:9 stays 16:9.
+    assert abs(info.width / info.height - 1920 / 1080) < 0.02
 
 
 def test_unique_stem():

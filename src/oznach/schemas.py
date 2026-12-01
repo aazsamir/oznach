@@ -77,6 +77,7 @@ class StepBase(BaseModel):
     name: str = Field(default="", description="human readable label")
     enabled: bool = True
     prompt: str = Field(min_length=1)
+    # Overrides ``Pipeline.system_prompt`` for this step only.
     system_prompt: str | None = None
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
@@ -100,9 +101,13 @@ class ImageCaptionStep(StepBase):
     """Caption a single keyframe taken from the scene."""
 
     type: Literal["image"] = "image"
+
     # Where inside the scene the keyframe is taken (0.0 = start, 1.0 = end).
     frame_position: float = Field(default=0.5, ge=0.0, le=1.0)
     max_side: int | None = Field(default=None, ge=64, le=8192)
+    # Cap on width*height of the frame sent to the model (None = use the
+    # ``image_max_pixels`` setting). Roughly 512000 gives ~0.5 MP.
+    max_pixels: int | None = Field(default=None, ge=4096, le=16777216)
 
 
 class VideoCaptionStep(StepBase):
@@ -118,12 +123,20 @@ class VideoCaptionStep(StepBase):
     max_clip_seconds: float = Field(default=12.0, gt=0.0, le=600.0)
     max_frames: int = Field(default=4, ge=1, le=64)
     max_side: int | None = Field(default=None, ge=64, le=8192)
+    # Per-frame pixel cap; see :class:`ImageCaptionStep`.
+    max_pixels: int | None = Field(default=None, ge=4096, le=16777216)
 
 
 class TagStep(StepBase):
-    """Extract danbooru-style tags for a scene from a predefined vocabulary."""
+    """Extract danbooru-style tags from a predefined vocabulary.
+
+    ``scope="scene"`` (the default) tags each scene on its own captions.
+    ``scope="media"`` runs once per media item, feeding every scene's captions
+    into one request, and applies the result to all scenes of that media.
+    """
 
     type: Literal["tags"] = "tags"
+    scope: Literal["scene", "media"] = "scene"
     max_tags: int = Field(default=20, ge=1, le=200)
     allow_new_tags: bool = False
     min_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -158,6 +171,15 @@ class Pipeline(BaseModel):
     notes: str = ""
     scene_detection: SceneDetection = Field(default_factory=SceneDetection)
     steps: list[CaptionStep] = Field(min_length=1)
+    # Applied to every step; a step's own ``system_prompt`` wins.
+    system_prompt: str | None = None
+    # Assistant prefill for every image/video step: the reply is forced to start
+    # with this text. It pins the output format, and it stops models from
+    # opening with "I cannot fulfill this request" (llama.cpp continues the
+    # message instead of letting the model choose its opening tokens). Steps
+    # that run under a JSON-schema grammar (tag steps) never get one, because
+    # llama.cpp rejects that combination.
+    reply_prefix: str | None = None
     default_image_model: str | None = None
     default_video_model: str | None = None
     default_text_model: str | None = None
@@ -191,14 +213,28 @@ class Pipeline(BaseModel):
 # ---------------------------------------------------------------------------
 # Pipeline hashing / caching
 # ---------------------------------------------------------------------------
-def step_cache_key(step: CaptionStep, resolved_model: str) -> str:
-    """Hash of everything that influences the model output of a step."""
+def step_cache_key(
+    step: CaptionStep,
+    resolved_model: str,
+    *,
+    prefix: str | None = None,
+    inputs: str | None = None,
+) -> str:
+    """Hash of everything that influences the model output of a step.
+
+    ``prefix`` is the pipeline-wide prefill; it is not part of the step, but it
+    changes the reply, so it belongs in the key. ``inputs`` carries text the step
+    reads from outside itself (a media-wide tag step consumes every scene's
+    captions), hashed so a caption edit invalidates the result.
+    """
 
     payload = step.model_dump(mode="json")
     # Cosmetic / bookkeeping fields do not change the output.
     for key in ("name", "enabled", "include_previous_captions"):
         payload.pop(key, None)
     payload["resolved_model"] = resolved_model
+    payload["prefix"] = prefix
+    payload["inputs"] = hashlib.sha256(inputs.encode()).hexdigest() if inputs else None
     return canonical_hash(payload)
 
 
@@ -296,6 +332,8 @@ class Job(BaseModel):
     done: int = 0
     failed: int = 0
     error: str | None = None
+    # Free-form summary written when the job ends (ids, counts, per-item errors).
+    result: dict[str, Any] | None = None
     cancel_requested: bool = False
     created_at: datetime | None = None
     started_at: datetime | None = None
@@ -354,9 +392,37 @@ class ExportRow(BaseModel):
 # Request bodies
 # ---------------------------------------------------------------------------
 class IngestRequest(BaseModel):
+    """Paths to ingest; a path may be a file or a directory."""
+
     paths: list[str] = Field(min_length=1)
     recursive: bool = False
     extensions: list[str] | None = None
+
+
+class IngestJobRequest(IngestRequest):
+    """Ingest and, optionally, keep going: detect scenes, then caption."""
+
+    prepare: bool = True
+    caption: bool = False
+    force: bool = False
+    step_ids: list[str] | None = None
+
+
+class CaptionJobRequest(BaseModel):
+    """Caption one file, by path or by an already ingested media id."""
+
+    path: str | None = None
+    media_id: int | None = None
+    # Only used when ingesting ``path``.
+    prepare: bool = True
+    force: bool = False
+    step_ids: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> CaptionJobRequest:
+        if (self.path is None) == (self.media_id is None):
+            raise ValueError("send exactly one of 'path' or 'media_id'")
+        return self
 
 
 class RunRequest(BaseModel):
@@ -374,6 +440,25 @@ class TagUpsert(BaseModel):
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
+        value = value.strip().lower().replace(" ", "_")
+        if not TAG_RE.match(value):
+            raise ValueError("tag name must be lowercase snake_case")
+        return value
+
+
+class TagUpdate(BaseModel):
+    """Partial tag update; only the fields you send are written."""
+
+    name: str | None = None
+    category: str | None = None
+    description: str | None = None
+    enabled: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         value = value.strip().lower().replace(" ", "_")
         if not TAG_RE.match(value):
             raise ValueError("tag name must be lowercase snake_case")

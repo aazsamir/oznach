@@ -47,6 +47,56 @@ def test_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert settings.data_dir == tmp_path / "data"
 
 
+def test_dotenv_file_is_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "OZNACH_PORT=9911\n"
+        "OZNACH_ACCESS_LOG=false\n"
+        "OZNACH_CORS_ORIGINS=http://a.example,http://b.example\n"
+        "OZNACH_MAX_CONCURRENT_JOBS=3\n"
+        "UNRELATED=1\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "OZNACH_PORT",
+        "OZNACH_ACCESS_LOG",
+        "OZNACH_CORS_ORIGINS",
+        "OZNACH_MAX_CONCURRENT_JOBS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    settings = Settings.load(tmp_path / "missing.json", env_file=env_file)
+    assert settings.port == 9911
+    assert settings.access_log is False
+    assert settings.cors_origins == ("http://a.example", "http://b.example")
+    assert settings.max_concurrent_jobs == 3
+
+
+def test_env_file_only_reports_oznach_keys(tmp_path: Path):
+    from oznach.config import read_env_file
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OZNACH_PORT=1\nUNRELATED=2\n# comment\n", encoding="utf-8")
+    assert read_env_file(env_file) == {"OZNACH_PORT": "1"}
+
+
+def test_real_environment_beats_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("OZNACH_PORT=9911\n", encoding="utf-8")
+    monkeypatch.setenv("OZNACH_PORT", "7777")
+    assert Settings.load(tmp_path / "missing.json", env_file=env_file).port == 7777
+
+
+def test_missing_dotenv_is_ignored(tmp_path: Path):
+    assert Settings.load(tmp_path / "missing.json", env_file=tmp_path / "nope").port == 8731
+
+
+def test_secrets_are_not_written_to_the_config_file(tmp_path: Path):
+    settings = replace(Settings(), api_token="secret")
+    target = write_config(settings, tmp_path / "config.json")
+    assert "secret" not in target.read_text()
+    assert Settings.from_dict(json.loads(target.read_text())).api_token is None
+
+
 def test_allowed_roots(tmp_path: Path):
     inside = tmp_path / "inside"
     inside.mkdir()

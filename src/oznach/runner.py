@@ -43,6 +43,11 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 
+# A media-wide tag step puts every scene's captions in one request, so long
+# videos can outgrow the model's context window. Past this many characters the
+# blocks are trimmed evenly, keeping every scene represented.
+MEDIA_CAPTION_BUDGET = 12_000
+
 
 class PipelineError(RuntimeError):
     """Raised for configuration or pipeline problems."""
@@ -113,6 +118,20 @@ def _extract_json(text: str) -> Any:
             except json.JSONDecodeError:
                 continue
     raise PipelineError(f"model did not return valid JSON: {text[:300]!r}")
+
+
+def _apply_prefix(messages: list[dict[str, Any]], prefix: str | None) -> None:
+    """Append an assistant prefill so the reply must start with ``prefix``.
+
+    llama.cpp pre-fills the last assistant message instead of treating it as a
+    finished turn, so the model continues from there. That pins the output
+    format, and it stops models that would otherwise open with "I cannot
+    fulfill this request" from ever sampling those tokens. Note that the server
+    echoes the prefill back inside ``message.content``.
+    """
+
+    if prefix:
+        messages.append({"role": "assistant", "content": prefix})
 
 
 def _normalise_tag_name(name: str) -> str:
@@ -186,6 +205,9 @@ class PipelineRunner:
         )
         self.on_progress = on_progress
         self._cancel_event = asyncio.Event()
+        # Files that could not be ingested (unreadable, vanished, broken):
+        # reported by the caller instead of aborting the whole batch.
+        self.ingest_errors: list[str] = []
 
     # -- control -----------------------------------------------------------
     def cancel(self) -> None:
@@ -256,35 +278,48 @@ class PipelineRunner:
 
         files = self.collect_paths(paths, recursive=recursive, extensions=extensions)
         items: list[MediaItem] = []
+        self.ingest_errors = []
         for path in files:
-            kind = media_mod.kind_from_extension(path)
-            if kind is None:
+            try:
+                item = self._ingest_file(path, probe=probe)
+            except Exception as exc:
+                # One unreadable or vanishing file must not lose the rest.
+                message = f"{path}: {exc}"
+                self.ingest_errors.append(message)
+                log.warning("skipping %s", message)
                 continue
-            stat = path.stat()
-            duration = width = height = None
-            codec = None
-            if probe:
-                try:
-                    info = media_mod.probe(path)
-                    kind = info.kind
-                    duration = info.duration
-                    width = info.width
-                    height = info.height
-                    codec = info.codec
-                except media_mod.MediaError:
-                    duration = width = height = codec = None
-            item, _ = self.db.upsert_media(
-                str(path),
-                kind,
-                size=stat.st_size,
-                mtime=stat.st_mtime,
-                duration=duration,
-                width=width,
-                height=height,
-                codec=codec,
-            )
-            items.append(item)
+            if item is not None:
+                items.append(item)
         return items
+
+    def _ingest_file(self, path: Path, *, probe: bool) -> MediaItem | None:
+        kind = media_mod.kind_from_extension(path)
+        if kind is None:
+            return None
+        stat = path.stat()
+        duration = width = height = None
+        codec = None
+        if probe:
+            try:
+                info = media_mod.probe(path)
+                kind = info.kind
+                duration = info.duration
+                width = info.width
+                height = info.height
+                codec = info.codec
+            except media_mod.MediaError:
+                duration = width = height = codec = None
+        item, _ = self.db.upsert_media(
+            str(path),
+            kind,
+            size=stat.st_size,
+            mtime=stat.st_mtime,
+            duration=duration,
+            width=width,
+            height=height,
+            codec=codec,
+        )
+        return item
 
     # -- preparation -------------------------------------------------------
     def _scene_spans(self, item: MediaItem, detection: SceneDetection) -> list[tuple[float, float]]:
@@ -370,30 +405,76 @@ class PipelineRunner:
             self.db.update_scene(scene.id, keyframe=str(dest))
 
     # -- frames ------------------------------------------------------------
+    def _image_limits(self, step: CaptionStep) -> tuple[int | None, int | None]:
+        """Effective ``(max_side, max_pixels)`` for a step.
+
+        Per-step values win; unset ones fall back to the settings, and 0 means
+        "no cap" in both places.
+        """
+        max_side = step.max_side if step.max_side is not None else self.settings.max_side
+        max_pixels = (
+            step.max_pixels if step.max_pixels is not None else self.settings.image_max_pixels
+        )
+        return (max_side or None), (max_pixels or None)
+
+    def reply_prefix(self, pipeline: Pipeline, step: CaptionStep) -> str | None:
+        """The assistant prefill for a step.
+
+        Comes from the pipeline. Steps that run under a JSON-schema grammar (tag
+        steps, or any step with its own ``json_schema``) never get one:
+        llama.cpp rejects a prefill together with a grammar with HTTP 400.
+        """
+        if step.type == "tags" or step.json_schema is not None:
+            return None
+        return pipeline.reply_prefix or None
+
+    def effective_step(self, pipeline: Pipeline, step: CaptionStep) -> CaptionStep:
+        """Bake the pipeline-wide defaults and the resize budget into the step.
+
+        The cache key is a hash of the step, so this also makes a change of
+        ``image_max_pixels`` or the pipeline's ``system_prompt`` invalidate
+        captions produced under the old values.
+        """
+        updates: dict[str, Any] = {}
+        system_prompt = step.system_prompt or pipeline.system_prompt
+        if system_prompt != step.system_prompt:
+            updates["system_prompt"] = system_prompt
+        if step.type in ("image", "video"):
+            max_side, max_pixels = self._image_limits(step)
+            updates["max_side"] = max_side
+            updates["max_pixels"] = max_pixels
+        return step.model_copy(update=updates) if updates else step
+
     def frame_for_position(
-        self, item: MediaItem, scene: Scene, position: float, max_side: int | None
+        self,
+        item: MediaItem,
+        scene: Scene,
+        position: float,
+        max_side: int | None,
+        max_pixels: int | None = None,
     ) -> Path:
         if item.kind is MediaKind.IMAGE:
-            return Path(item.path)
+            return self._image_frame(item, max_side, max_pixels)
         cache_dir = self.settings.artifacts_dir / "frames" / str(item.id)
         cache_dir.mkdir(parents=True, exist_ok=True)
         stamp = f"{scene.idx:04d}_{position:.3f}"
-        dest = cache_dir / f"{stamp}.jpg"
+        tag = media_mod.scale_tag(max_side, max_pixels)
+        dest = cache_dir / (f"{stamp}_{tag}.jpg" if tag else f"{stamp}.jpg")
         if dest.exists():
             return dest
         timestamp = scene.start + (scene.end - scene.start) * position
-        return media_mod.extract_frame(item.path, timestamp, dest, max_side=max_side)
+        return media_mod.extract_frame(
+            item.path, timestamp, dest, max_side=max_side, max_pixels=max_pixels
+        )
 
     def frames_for_video(self, item: MediaItem, scene: Scene, step: VideoCaptionStep) -> list[Path]:
         if item.kind is MediaKind.IMAGE:
-            return [Path(item.path)]
+            return self._image_frames(item, step)
+        tag = media_mod.scale_tag(step.max_side, step.max_pixels)
         clip_end = min(scene.end, scene.start + step.max_clip_seconds)
-        cache_dir = (
-            self.settings.artifacts_dir
-            / "frames"
-            / str(item.id)
-            / f"{scene.idx:04d}_{step.max_clip_seconds:g}_{step.max_frames}"
-        )
+        name = f"{scene.idx:04d}_{step.max_clip_seconds:g}_{step.max_frames}"
+        folder = f"{name}_{tag}" if tag else name
+        cache_dir = self.settings.artifacts_dir / "frames" / str(item.id) / folder
         existing = sorted(cache_dir.glob("frame_*.jpg")) if cache_dir.exists() else []
         if len(existing) == step.max_frames:
             return existing
@@ -404,14 +485,67 @@ class PipelineRunner:
             step.max_frames,
             cache_dir,
             max_side=step.max_side,
+            max_pixels=step.max_pixels,
         )
+
+    def _image_frame(self, item: MediaItem, max_side: int | None, max_pixels: int | None) -> Path:
+        """A still image, downscaled into the artifacts cache when needed."""
+
+        if not max_side and not max_pixels:
+            return Path(item.path)
+        tag = media_mod.scale_tag(max_side, max_pixels)
+        dest = (
+            self.settings.artifacts_dir
+            / "images"
+            / str(item.id)
+            / f"{tag}_{int(item.mtime or 0)}.jpg"
+        )
+        if dest.exists():
+            return dest
+        return media_mod.resize_image(item.path, dest, max_side=max_side, max_pixels=max_pixels)
+
+    def _image_frames(self, item: MediaItem, step: VideoCaptionStep) -> list[Path]:
+        """A still image feeding a video step: one frame, one sample."""
+
+        return [self._image_frame(item, step.max_side, step.max_pixels)]
 
     # -- prompts -----------------------------------------------------------
     def _tag_vocabulary(self) -> list[str]:
         return [tag.name for tag in self.db.list_tags(enabled_only=True, limit=5000)]
 
-    def _scene_captions_text(self, scene_id: int) -> str:
-        captions = self.db.get_captions(scene_id)
+    def _media_captions_text(self, scenes: Sequence[Scene], skip: set[str]) -> str:
+        """All scenes' captions, labelled, for a media-wide tag step.
+
+        Captions produced by media-scope steps are skipped: otherwise the tag
+        step would read its own previous output and never hit the cache again.
+        """
+
+        blocks: list[str] = []
+        for scene in scenes:
+            text = self._scene_captions_text(scene.id, skip=skip)
+            if not text:
+                continue
+            blocks.append(f"Scene {scene.idx + 1} ({scene.start:.1f}s-{scene.end:.1f}s):\n{text}")
+        total = sum(len(block) for block in blocks)
+        if total > MEDIA_CAPTION_BUDGET and blocks:
+            share = MEDIA_CAPTION_BUDGET // len(blocks)
+            log.warning(
+                "media tag prompt is %d chars; trimming each scene to %d to stay in context",
+                total,
+                share,
+            )
+            blocks = [
+                block if len(block) <= share else block[: max(0, share - 1)].rstrip() + "…"
+                for block in blocks
+            ]
+        return "\n\n".join(blocks)
+
+    def _scene_captions_text(self, scene_id: int, *, skip: set[str] | None = None) -> str:
+        captions = [
+            caption
+            for caption in self.db.get_captions(scene_id)
+            if not skip or caption.step_id not in skip
+        ]
         if not captions:
             return ""
         lines = []
@@ -421,9 +555,18 @@ class PipelineRunner:
         return "\n".join(lines)
 
     def _prompt_values(
-        self, item: MediaItem, scene: Scene, step: CaptionStep, tags: list[str]
+        self,
+        item: MediaItem,
+        scene: Scene,
+        step: CaptionStep,
+        tags: list[str],
+        *,
+        captions: str | None = None,
     ) -> dict[str, Any]:
-        previous = self._scene_captions_text(scene.id) if step.include_previous_captions else ""
+        if captions is not None:
+            previous = captions
+        else:
+            previous = self._scene_captions_text(scene.id) if step.include_previous_captions else ""
         return {
             "media_path": item.path,
             "media_name": Path(item.path).name,
@@ -471,7 +614,8 @@ class PipelineRunner:
         steps = [
             step
             for step in pipeline.enabled_steps
-            if options.step_ids is None or step.id in options.step_ids
+            if (options.step_ids is None or step.id in options.step_ids)
+            and not self._is_media_step(step)
         ]
         total = len(steps)
         errors: list[str] = []
@@ -479,14 +623,18 @@ class PipelineRunner:
             if self.cancelled:
                 break
             model = self._resolve_model(pipeline, step)
-            key = step_cache_key(step, model)
+            # ``effective`` carries the pipeline-wide system prompt and the
+            # resolved resize budget, so the cache key changes with either.
+            effective = self.effective_step(pipeline, step)
+            prefix = self.reply_prefix(pipeline, step)
+            key = step_cache_key(effective, model, prefix=prefix)
             if not options.force and self.db.get_caption(scene.id, step.id, key):
                 done.append(step.id)
                 self._emit_step("caption_step_done", scene, step, index, total, cached=True)
                 continue
             self._emit_step("caption_step_start", scene, step, index, total)
             try:
-                await self._run_step(item, scene, step, model, key)
+                await self._run_step(item, scene, effective, prefix, model, key)
             except Exception as exc:
                 # One broken step (bad frame, model error, ...) must not throw
                 # away the captions the other steps already produced.
@@ -503,6 +651,22 @@ class PipelineRunner:
         if not self.cancelled and len(done) == len(steps):
             self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
         return done
+
+    @staticmethod
+    def _is_media_step(step: CaptionStep) -> bool:
+        """Steps that run once per media item instead of once per scene."""
+
+        return step.type == "tags" and getattr(step, "scope", "scene") == "media"
+
+    def media_steps(self, pipeline: Pipeline, options: RunOptions | None = None) -> list[TagStep]:
+        options = options or RunOptions()
+        return [
+            step
+            for step in pipeline.enabled_steps
+            if isinstance(step, TagStep)
+            and self._is_media_step(step)
+            and (options.step_ids is None or step.id in options.step_ids)
+        ]
 
     def _emit_step(
         self,
@@ -536,13 +700,14 @@ class PipelineRunner:
         item: MediaItem,
         scene: Scene,
         step: CaptionStep,
+        prefix: str | None,
         model: str,
         key: str,
     ) -> None:
         if step.type == "tags":
             await self._run_tag_step(item, scene, step, model, key)
             return
-        await self._run_caption_step(item, scene, step, model, key)
+        await self._run_caption_step(item, scene, step, prefix, model, key)
 
     def _extra_body(self, step: CaptionStep) -> dict[str, Any] | None:
         """Build the extra request fields for llama.cpp.
@@ -555,6 +720,11 @@ class PipelineRunner:
 
         extra: dict[str, Any] = {}
         if self.settings.disable_thinking:
+            extra["chat_template_kwargs"] = {"enable_thinking": False}
+        if step.json_schema is not None:
+            # A JSON-schema grammar constrains every generated token, so a
+            # model cannot think first and answer after: thinking models burn
+            # the budget on prose that the grammar then rejects as invalid JSON.
             extra["chat_template_kwargs"] = {"enable_thinking": False}
         if step.extra_body:
             for key, value in step.extra_body.items():
@@ -569,6 +739,7 @@ class PipelineRunner:
         item: MediaItem,
         scene: Scene,
         step: ImageCaptionStep | VideoCaptionStep,
+        prefix: str | None,
         model: str,
         key: str,
     ) -> None:
@@ -582,6 +753,7 @@ class PipelineRunner:
                     scene,
                     effective.frame_position,
                     effective.max_side,
+                    effective.max_pixels,
                 )
                 images = [frame]
             else:
@@ -596,6 +768,7 @@ class PipelineRunner:
                 images=data_urls,
                 system_prompt=effective.system_prompt,
             )
+            _apply_prefix(messages, prefix)
             result = await self.client.chat(
                 messages,
                 model=model,
@@ -650,21 +823,29 @@ class PipelineRunner:
         )
         self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
 
-    async def _run_tag_step(
+    async def _tag_request(
         self,
         item: MediaItem,
         scene: Scene,
         step: TagStep,
         model: str,
-        key: str,
-    ) -> None:
+        *,
+        captions: str | None = None,
+    ) -> tuple[list[tuple[str, float | None]], ChatResult, str]:
+        """Ask the model for tags and parse them.
+
+        Returns ``(pairs, result, prompt)``; applying them is the caller's job,
+        because a scene-scoped step touches one scene and a media-scoped one
+        touches all of them.
+        """
+
         vocabulary = self._tag_vocabulary()
         effective = step
         attempt = 0
         while True:
             prompt = render_prompt(
                 effective.prompt,
-                self._prompt_values(item, scene, effective, vocabulary),
+                self._prompt_values(item, scene, effective, vocabulary, captions=captions),
             )
             schema = effective.json_schema or {
                 "type": "object",
@@ -709,6 +890,17 @@ class PipelineRunner:
                     effective = effective.model_copy(update={"max_tokens": bumped})
                     continue
                 raise
+        return pairs, result, prompt
+
+    async def _run_tag_step(
+        self,
+        item: MediaItem,
+        scene: Scene,
+        step: TagStep,
+        model: str,
+        key: str,
+    ) -> None:
+        pairs, result, prompt = await self._tag_request(item, scene, step, model)
         self.db.set_scene_tags(
             scene.id,
             pairs,
@@ -732,6 +924,77 @@ class PipelineRunner:
         self.db.update_scene(scene.id, status=SceneStatus.DONE, error="")
 
     # -- whole media -------------------------------------------------------
+    async def run_media_tags(
+        self,
+        item: MediaItem,
+        pipeline: Pipeline,
+        *,
+        options: RunOptions | None = None,
+    ) -> list[str]:
+        """Run every media-scoped tag step once, over all of the media's captions.
+
+        One request per step instead of one per scene. The tags are written to
+        every scene (so per-scene exports and the UI keep working) and the raw
+        response is stored as a caption on the first scene.
+        """
+
+        options = options or RunOptions()
+        steps = self.media_steps(pipeline, options)
+        if not steps:
+            return []
+        scenes = self.db.list_scenes(item.id)
+        if not scenes:
+            raise PipelineError(f"media {item.id} has no scenes to tag")
+        anchor = scenes[0]
+        captions = self._media_captions_text(
+            scenes, skip={media_step.id for media_step in self.media_steps(pipeline)}
+        )
+        done: list[str] = []
+        for index, step in enumerate(steps, start=1):
+            if self.cancelled:
+                break
+            model = self._resolve_model(pipeline, step)
+            effective = self.effective_step(pipeline, step)
+            key = step_cache_key(effective, model, inputs=captions)
+            if not options.force and self.db.get_caption(anchor.id, step.id, key):
+                done.append(step.id)
+                self._emit_step("caption_step_done", anchor, step, index, len(steps), cached=True)
+                continue
+            self._emit_step("caption_step_start", anchor, step, index, len(steps))
+            try:
+                pairs, result, prompt = await self._tag_request(
+                    item, anchor, effective, model, captions=captions
+                )
+            except Exception as exc:
+                self._emit_step(
+                    "caption_step_failed", anchor, step, index, len(steps), error=str(exc)
+                )
+                raise
+            for scene in scenes:
+                self.db.set_scene_tags(
+                    scene.id,
+                    pairs,
+                    source=step.id,
+                    replace_source=True,
+                    allow_new=step.allow_new_tags,
+                )
+            self.db.upsert_caption(
+                anchor.id,
+                step_id=step.id,
+                step_name=step.name or step.id,
+                step_hash=key,
+                method="tags",
+                prompt=prompt,
+                model=result.model or model,
+                text=json.dumps([name for name, _ in pairs]),
+                usage=result.usage,
+                finish_reason=result.finish_reason,
+                latency_ms=result.latency_ms,
+            )
+            done.append(step.id)
+            self._emit_step("caption_step_done", anchor, step, index, len(steps))
+        return done
+
     async def run_media(
         self,
         media_id: int,
@@ -767,6 +1030,13 @@ class PipelineRunner:
                     self._emit({"type": "scene_error", "scene_id": scene.id, "error": str(exc)})
 
         await asyncio.gather(*(handle(scene) for scene in scenes))
+        if not self.cancelled and self.media_steps(pipeline, options):
+            try:
+                await self.run_media_tags(item, pipeline, options=options)
+            except Exception as exc:
+                stats.failed += 1
+                stats.errors.append(f"tags: {exc}")
+                self._emit({"type": "media_tags_error", "media_id": media_id, "error": str(exc)})
         if self.cancelled:
             final = MediaStatus.READY
         elif stats.failed:

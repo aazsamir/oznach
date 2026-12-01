@@ -139,13 +139,17 @@ def default_pipeline() -> Pipeline:
 
     return Pipeline(
         name="default",
-        version=2,
+        version=3,
+        system_prompt=CAPTION_SYSTEM_PROMPT,
+        reply_prefix="The scene shows",
         notes=(
             "Scene-level captioning for images and videos. Image steps run on "
             "one keyframe per scene; video steps sample frames across the "
             "scene (capped by max_clip_seconds). Truncated responses are "
             "retried with a larger budget and flagged; set disable_thinking if "
-            "a model dumps its reasoning into the caption. Edit prompts freely."
+            "a model dumps its reasoning into the caption. The pipeline-wide "
+            "system_prompt and reply_prefix apply to every step unless a step "
+            "overrides the system prompt. Edit prompts freely."
         ),
         scene_detection=SceneDetection(
             enabled=True,
@@ -162,7 +166,6 @@ def default_pipeline() -> Pipeline:
                     "doing, their clothing and appearance, the setting, and the "
                     "lighting. Be concrete and factual. Do not moralise."
                 ),
-                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
                 max_tokens=768,
                 frame_position=0.5,
@@ -175,7 +178,6 @@ def default_pipeline() -> Pipeline:
                     "its atmosphere: location, room type, furniture, time of "
                     "day, lighting and mood. Do not describe the people."
                 ),
-                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
                 max_tokens=384,
                 frame_position=0.5,
@@ -189,7 +191,6 @@ def default_pipeline() -> Pipeline:
                     "clothing, expressions and poses. Do not invent details "
                     "that are not visible."
                 ),
-                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
                 max_tokens=512,
                 frame_position=0.5,
@@ -203,7 +204,6 @@ def default_pipeline() -> Pipeline:
                     "the action, how the people move, and how the scene "
                     "changes from the first frame to the last. Be concrete."
                 ),
-                system_prompt=CAPTION_SYSTEM_PROMPT,
                 temperature=0.2,
                 max_tokens=768,
                 max_clip_seconds=15.0,

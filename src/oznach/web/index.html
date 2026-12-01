@@ -46,7 +46,13 @@
         <div class="panel-head">
           <h2>Media</h2>
           <div class="row">
-            <input id="media-filter" type="search" placeholder="filter by path" />
+            <button id="media-refresh">Refresh</button>
+          </div>
+        </div>
+
+        <div class="form-grid media-filters">
+          <label>Path <input id="media-filter" type="search" placeholder="filter by path" /></label>
+          <label>Status
             <select id="media-status">
               <option value="">any status</option>
               <option value="pending">pending</option>
@@ -55,8 +61,53 @@
               <option value="done">done</option>
               <option value="error">error</option>
             </select>
-            <button id="media-refresh">Refresh</button>
-          </div>
+          </label>
+          <label>Scenes
+            <select id="media-scenes">
+              <option value="">any scenes</option>
+              <option value="yes">detected</option>
+              <option value="no">not detected</option>
+            </select>
+          </label>
+          <label>Captions
+            <select id="media-captions">
+              <option value="">any captions</option>
+              <option value="yes">with captions</option>
+              <option value="no">without captions</option>
+            </select>
+          </label>
+          <label>Caption text <input id="media-caption-query" type="search" placeholder="text in a caption" /></label>
+          <label>Tag <input id="media-tag" type="text" list="media-tag-options" placeholder="e.g. bedroom" autocomplete="off" /></label>
+          <label>Tag match
+            <select id="media-tag-mode">
+              <option value="all">has all tags</option>
+              <option value="any">has any tag</option>
+            </select>
+          </label>
+          <label>More tags <input id="media-tag-extra" type="text" list="media-tag-options" placeholder="second tag (optional)" autocomplete="off" /></label>
+        </div>
+        <datalist id="media-tag-options"></datalist>
+
+        <div class="row bulk-bar">
+          <label class="check"><input id="media-select-all" type="checkbox" /> select visible</label>
+          <span id="media-selection" class="hint">none selected</span>
+          <button id="bulk-stop" class="danger" hidden>Stop</button>
+        </div>
+        <div class="row bulk-bar">
+          <span class="hint">prepare</span>
+          <button id="bulk-prepare-selected" class="ghost" disabled>Detect scenes: selected</button>
+          <button id="bulk-prepare-missing" class="ghost">Detect scenes: missing</button>
+          <button id="bulk-prepare-all" class="ghost">Re-detect all (force)</button>
+        </div>
+        <div class="row bulk-bar">
+          <span class="hint">caption</span>
+          <button id="bulk-recaption" disabled>Re-caption selected</button>
+          <button id="bulk-missing">Caption media without captions</button>
+          <button id="bulk-all">Re-caption everything</button>
+        </div>
+        <div class="row" id="bulk-progress" hidden>
+          <div class="progress"><span></span></div>
+          <span class="scene-progress-label" id="bulk-progress-label"></span>
         </div>
         <div id="media-list" class="media-list"></div>
       </div>
@@ -98,6 +149,20 @@
               <label>Max scene seconds <input id="sd-max" type="number" step="0.1" min="0" placeholder="no limit" /></label>
               <label>Skip start (s) <input id="sd-skip-start" type="number" step="0.1" min="0" /></label>
               <label>Skip end (s) <input id="sd-skip-end" type="number" step="0.1" min="0" /></label>
+            </div>
+          </fieldset>
+
+          <fieldset class="editor-section">
+            <legend>Pipeline-wide defaults</legend>
+            <p class="hint">
+              Applied to every step. A step can override the system prompt; the
+              reply prefix is the assistant prefill (llama.cpp continues it, so
+              the model never opens with a refusal). Steps that constrain output
+              with a JSON schema — tag steps — never get a prefix.
+            </p>
+            <div class="form-grid">
+              <label class="wide">System prompt <textarea id="pl-system" rows="3" spellcheck="false" placeholder="optional"></textarea></label>
+              <label>Reply prefix <input id="pl-prefix" type="text" spellcheck="false" placeholder="off, e.g. The scene shows" /></label>
             </div>
           </fieldset>
 

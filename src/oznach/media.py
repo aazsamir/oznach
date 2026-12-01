@@ -255,13 +255,48 @@ def detect_scenes(
     return spans or [(0.0, round(duration, 3))]
 
 
-def _scale_filter(max_side: int | None) -> str | None:
-    if not max_side:
+def _scale_filter(max_side: int | None, max_pixels: int | None) -> str | None:
+    """An ffmpeg ``scale`` expression that only ever downscales.
+
+    ``max_side`` caps the longer edge. ``max_pixels`` caps ``width * height``,
+    which is what multimodal models actually pay for: their image encoder
+    turns the picture into a fixed number of tokens derived from its area. For
+    an image of area ``iw*ih`` scaled to ``max_pixels`` the width is
+    ``sqrt(max_pixels * iw / ih)``; the height follows from the aspect ratio via
+    ffmpeg's ``-2`` (keep ratio, round to an even number).
+    """
+    if not max_side and not max_pixels:
         return None
-    return f"scale='if(gt(iw,ih),min({max_side},iw),-2)':'if(gt(iw,ih),-2,min({max_side},ih))'"
+    limits = ["iw"]
+    if max_side:
+        limits.append(str(int(max_side)))
+    if max_pixels:
+        limits.append(f"sqrt({int(max_pixels)}*iw/ih)")
+    # ffmpeg's ``min()`` takes exactly two arguments, so fold right-to-left.
+    width = limits[-1]
+    for limit in reversed(limits[:-1]):
+        width = f"min({limit},{width})"
+    return f"scale='trunc(({width})/2)*2':-2"
 
 
-def _frame_args(path: str | Path, dest: str | Path, seek: list[str], scale: str | None) -> list[str]:
+def scale_tag(max_side: int | None, max_pixels: int | None) -> str:
+    """A short, filesystem-safe identifier for a resize budget.
+
+    Derived frames are cached on disk, so the budget has to be part of their
+    name: otherwise a 0.5 MP run silently reuses the 2 MP frames of an earlier
+    run.
+    """
+    parts: list[str] = []
+    if max_side:
+        parts.append(f"s{int(max_side)}")
+    if max_pixels:
+        parts.append(f"p{int(max_pixels)}")
+    return "_".join(parts)
+
+
+def _frame_args(
+    path: str | Path, dest: str | Path, seek: list[str], scale: str | None
+) -> list[str]:
     args = [
         "ffmpeg",
         "-hide_banner",
@@ -288,12 +323,13 @@ def extract_frame(
     dest: str | Path,
     *,
     max_side: int | None = None,
+    max_pixels: int | None = None,
 ) -> Path:
     """Extract one frame at ``timestamp`` into ``dest`` (JPEG)."""
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    scale = _scale_filter(max_side)
+    scale = _scale_filter(max_side, max_pixels)
     seek = ["-ss", f"{max(0.0, timestamp):.3f}"]
     result = _run(_frame_args(path, dest, seek, scale), timeout=120.0)
     if result.returncode != 0 or not dest.exists():
@@ -309,6 +345,18 @@ def extract_frame(
     return dest
 
 
+def resize_image(
+    path: str | Path,
+    dest: str | Path,
+    *,
+    max_side: int | None = None,
+    max_pixels: int | None = None,
+) -> Path:
+    """Write a downscaled copy of a still image to ``dest`` (JPEG)."""
+
+    return extract_frame(path, 0.0, dest, max_side=max_side, max_pixels=max_pixels)
+
+
 def extract_frames(
     path: str | Path,
     start: float,
@@ -317,6 +365,7 @@ def extract_frames(
     dest_dir: str | Path,
     *,
     max_side: int | None = None,
+    max_pixels: int | None = None,
 ) -> list[Path]:
     """Extract ``count`` frames spread evenly across ``[start, end]``."""
 
@@ -337,7 +386,9 @@ def extract_frames(
     frames: list[Path] = []
     for index, timestamp in enumerate(timestamps):
         dest = dest_dir / f"frame_{index:03d}.jpg"
-        frames.append(extract_frame(path, timestamp, dest, max_side=max_side))
+        frames.append(
+            extract_frame(path, timestamp, dest, max_side=max_side, max_pixels=max_pixels)
+        )
     return frames
 
 

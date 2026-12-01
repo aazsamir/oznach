@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,6 +21,8 @@ from .schemas import (
     Pipeline,
     TagUpsert,
 )
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +155,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         ],
         args.json,
     )
+    for message in runner.ingest_errors:
+        print(f"skipped {message}", file=sys.stderr)
     print(f"ingested {len(items)} media file(s)", file=sys.stderr)
     return 0
 
@@ -513,12 +518,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     from .app import create_app
 
+    logging.basicConfig(
+        level=settings.log_level.upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     app = create_app(settings)
+    log_level = (args.log_level or settings.log_level).lower()
+    access_log_enabled = settings.access_log if args.access_log is None else args.access_log
+    log.info(
+        "serving on http://%s:%s (auth=%s, jobs=%d)",
+        args.host or settings.host,
+        args.port or settings.port,
+        "token" if settings.auth_enabled else "off",
+        settings.max_concurrent_jobs,
+    )
     uvicorn.run(
         app,
         host=args.host or settings.host,
         port=args.port or settings.port,
-        log_level="info",
+        log_level=log_level,
+        access_log=access_log_enabled,
+        # The job manager and SQLite live in this process: keep one worker.
+        workers=1,
         reload=False,
     )
     return 0
@@ -637,6 +658,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="run the API server and web UI")
     p.add_argument("--host")
     p.add_argument("--port", type=int)
+    p.add_argument("--log-level", help="debug, info, warning, error (default: from settings)")
+    p.add_argument(
+        "--access-log",
+        dest="access_log",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="log one line per HTTP request",
+    )
     p.set_defaults(func=cmd_serve)
 
     return parser

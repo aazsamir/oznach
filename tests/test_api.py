@@ -148,6 +148,33 @@ def test_pipeline_node_types(client: TestClient):
     widgets = {widget["name"] for widget in image["widgets"]}
     assert {"frame_position", "max_pixels", "temperature"} <= widgets
 
+    detector = next(spec for spec in payload["node_types"] if spec["type"] == "nudenet")
+    assert detector["levels"] == ["scene"]
+    assert [port["name"] for port in detector["outputs"]] == ["tags", "text"]
+    labels = next(widget for widget in detector["widgets"] if widget["name"] == "labels")
+    assert labels["kind"] == "multi"
+    assert "FACE_MALE" in labels["options"]
+    assert "FACE_MALE" not in labels["default"]
+
+
+def test_pipeline_accepts_a_detector_node(client: TestClient):
+    payload = {
+        "nodes": [
+            {"id": "scan", "type": "nudenet", "labels": ["BELLY_EXPOSED"], "min_confidence": 0.5},
+            {"id": "store", "type": "store_tags", "allow_new": True, "category": "nsfw"},
+        ],
+        "edges": [{"from": "scan", "from_port": "tags", "to": "store", "to_port": "tags"}],
+    }
+    response = client.put("/api/pipeline", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["nodes"][0]["labels"] == ["BELLY_EXPOSED"]
+    assert response.json()["nodes"][0]["min_confidence"] == 0.5
+
+    # An unknown label is a validation error, not a detector that finds nothing.
+    payload["nodes"][0]["labels"] = ["NIPPLES"]
+    assert client.put("/api/pipeline", json=payload).status_code == 422
+    client.post("/api/pipeline/reset")
+
 
 def test_pipeline_rejects_bad_wiring(client: TestClient):
     payload = {

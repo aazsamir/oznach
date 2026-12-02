@@ -42,6 +42,8 @@ from pydantic import (
     model_validator,
 )
 
+from .nudenet import NUDENET_DEFAULT_LABELS, NUDENET_LABELS
+
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_\-:.]{0,63}$")
 
@@ -147,13 +149,14 @@ class Widget(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     name: str
-    kind: Literal["text", "textarea", "number", "combo", "toggle", "json"]
+    kind: Literal["text", "textarea", "number", "combo", "toggle", "json", "multi"]
     default: Any = None
     label: str = ""
     help: str = ""
     minimum: float | None = None
     maximum: float | None = None
     step: float | None = None
+    #: Combo choices, or the checkboxes of a ``multi`` widget.
     options: list[str] | None = None
 
 
@@ -345,6 +348,75 @@ NODE_TYPES: list[NodeType] = [
             _MAX_SIDE,
             _MAX_PIXELS,
         ),
+    ),
+    NodeType(
+        type="nudenet",
+        label="NudeNet",
+        group="detect",
+        description=(
+            "Runs the NudeNet detector on frames of the scene: a local ONNX model, "
+            "no LLM call. Emits the labels it found, as tags you can store and "
+            "filter on, and as text you can feed a prompt."
+        ),
+        outputs=[
+            Port(name="tags", type=PortType.TAGS),
+            Port(name="text", type=PortType.TEXT),
+        ],
+        levels=[NodeLevel.scene],
+        output_kind=OutputKind.TAGS,
+        widgets=[
+            Widget(
+                name="labels",
+                kind="multi",
+                default=list(NUDENET_DEFAULT_LABELS),
+                options=list(NUDENET_LABELS),
+                label="Labels",
+                help=(
+                    "Only the ticked labels are reported. Faces are off by default "
+                    "because they say nothing about nudity."
+                ),
+            ),
+            Widget(
+                name="min_confidence",
+                kind="number",
+                default=0.35,
+                minimum=0.0,
+                maximum=1.0,
+                step=0.05,
+                label="Min confidence",
+            ),
+            Widget(
+                name="frames",
+                kind="number",
+                default=3,
+                minimum=1,
+                maximum=16,
+                label="Frames per scene",
+                help="Evenly spread over the scene; the scores of the frames are merged.",
+            ),
+            _MAX_SIDE,
+            _MAX_PIXELS,
+            Widget(
+                name="model_path",
+                kind="text",
+                default=None,
+                label="ONNX model",
+                help=(
+                    "Path to a NudeNet onnx file (e.g. 640m.onnx, more accurate but "
+                    "slower). Empty = the 320n model bundled with the package."
+                ),
+            ),
+            Widget(
+                name="inference_resolution",
+                kind="number",
+                default=320,
+                minimum=128,
+                maximum=1280,
+                step=64,
+                label="Inference resolution",
+                help="Must match the model: 320 for 320n, 640 for 640m.",
+            ),
+        ],
     ),
     NodeType(
         type="tags",
@@ -543,6 +615,36 @@ class TagsNode(NodeBase, _LLMFields):
     min_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
+class NudenetNode(NodeBase):
+    """Detect body parts and nudity with the local NudeNet ONNX model."""
+
+    type: Literal["nudenet"] = "nudenet"
+    #: Labels to report; anything the model finds outside this set is dropped.
+    labels: list[str] = Field(
+        default_factory=lambda: list(NUDENET_DEFAULT_LABELS), min_length=1
+    )
+    min_confidence: float = Field(default=0.35, ge=0.0, le=1.0)
+    #: Frames sampled per scene, spread evenly over it and merged by best score.
+    frames: int = Field(default=3, ge=1, le=16)
+    max_side: int | None = Field(default=None, ge=64, le=8192)
+    max_pixels: int | None = Field(default=None, ge=4096, le=16777216)
+    #: A different onnx file (640m); empty = the 320n weights in the package.
+    model_path: str | None = None
+    inference_resolution: int = Field(default=320, ge=128, le=1280)
+
+    @field_validator("labels")
+    @classmethod
+    def _validate_labels(cls, value: list[str]) -> list[str]:
+        wanted = {label.strip().upper() for label in value}
+        unknown = sorted(wanted - set(NUDENET_LABELS))
+        if unknown:
+            raise ValueError(
+                f"unknown NudeNet labels: {', '.join(unknown)} "
+                f"(known: {', '.join(NUDENET_LABELS)})"
+            )
+        return [label for label in NUDENET_LABELS if label in wanted]
+
+
 class CombineNode(NodeBase):
     """Collapse every scene's text into one media-level block."""
 
@@ -573,6 +675,7 @@ GraphNode = Annotated[
     | PromptNode
     | ImageNode
     | VideoNode
+    | NudenetNode
     | TagsNode
     | CombineNode
     | StoreTagsNode

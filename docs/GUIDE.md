@@ -39,6 +39,10 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 Requires `ffmpeg` and `ffprobe` on `PATH`.
 
+The `nudenet` node is optional: it pulls in onnxruntime + a small ONNX model
+instead of talking to llama.cpp (`.[dev,nsfw]` above, or `uv pip install nudenet`).
+A graph that does not use the node works without it.
+
 ## Quick start
 
 ```bash
@@ -180,6 +184,7 @@ Node types (`GET /api/pipeline/node-types` serves the same table to the UI):
 | `prompt` | media/scene | one text-only model call |
 | `image` | scene | caption one keyframe |
 | `video` | scene | caption a scene as several frames in one request |
+| `nudenet` | scene | local nudity detection, no LLM call (see below) |
 | `tags` | media/scene | pick tags from the vocabulary (`{tag_list}`, `{max_tags}`) |
 | `combine` | media | collapse every scene's value into one labelled block |
 | `store_tags` | derived | write a tags value into `scene_tags` |
@@ -189,6 +194,29 @@ Ports are typed (`text`, `tags`) and validated when the graph is saved: unknown
 ports, type mismatches, scene values feeding a media-only node and cycles are all
 rejected with a message naming the node. A value from a *lower* level is
 broadcast, so a per-media prompt can feed a per-scene node.
+
+### NudeNet detection
+
+`nudenet` runs the [NudeNet](https://github.com/notAI-tech/NudeNet) detector on
+the scene's frames — a local ONNX model, so it needs no llama.cpp server and
+costs no tokens. It has two outputs, from one saved row:
+
+| port | type | contents |
+| --- | --- | --- |
+| `tags` | tags | one tag per label that fired, with its best score — wire it to `store_tags` |
+| `text` | text | `belly exposed (0.80)` lines, strongest first — wire it into a `template` and a prompt |
+
+Widgets: `labels` (whitelist, faces are unticked by default — `FACE_MALE` says
+nothing about nudity), `min_confidence` (default 0.35), `frames` (evenly spaced
+samples of the scene, default 3; the best score per label wins), `max_side` /
+`max_pixels` for the frame size, and `model_path` + `inference_resolution` for a
+bigger weights file (`640m.onnx`, resolution 640).
+
+The node is scene-level, so a whole-video verdict is a `combine` of its `text`
+plus a media-level `prompt`, or a `store_tags` sink at media level (its tags are
+applied to every scene). Tag names are lowercased (`female_breast_exposed`), so
+`store_tags` needs `allow_new` unless you added them to the vocabulary; a
+category like `nsfw` keeps them apart in the tag list.
 
 ### Scene detection
 

@@ -1005,6 +1005,7 @@ async function openMedia(id) {
 const NODE_GROUP_COLORS = {
   source: { color: "#3b6f5c", bgcolor: "#22453a" },
   llm: { color: "#5b4f86", bgcolor: "#322c4d" },
+  detect: { color: "#3f7f8f", bgcolor: "#22454d" },
   aggregate: { color: "#8a6a2f", bgcolor: "#4a3a1c" },
   sink: { color: "#8a4457", bgcolor: "#4a2431" },
 };
@@ -1064,6 +1065,10 @@ function previewFor(draft) {
   if (draft.type === "literal") return draft.text || "";
   if (draft.type === "template") return draft.template || "";
   if (draft.type === "combine") return draft.label || "";
+  if (draft.type === "nudenet") {
+    const count = Array.isArray(draft.labels) ? draft.labels.length : 0;
+    return `${count} labels, min ${draft.min_confidence ?? 0}`;
+  }
   if (draft.type === "store_tags") return "writes scene tags";
   if (draft.type === "store_field") return `→ media.${draft.field || "title"}`;
   return "";
@@ -1440,6 +1445,22 @@ function widgetInput(widget, value, onInput) {
     select.addEventListener("change", () => onInput(select.value));
     return select;
   }
+  if (widget.kind === "multi") {
+    // A node field that is a list (NudeNet's labels): one checkbox per option.
+    const box = el("div", { class: "multi" });
+    const chosen = new Set(Array.isArray(value) ? value : []);
+    for (const option of widget.options || []) {
+      const input = el("input", { type: "checkbox", checked: chosen.has(option) });
+      input.addEventListener("change", () => {
+        if (input.checked) chosen.add(option);
+        else chosen.delete(option);
+        // Keep the option order, not the click order.
+        onInput((widget.options || []).filter((name) => chosen.has(name)));
+      });
+      box.append(el("label", { class: "check" }, input, option.toLowerCase()));
+    }
+    return box;
+  }
   if (widget.kind === "textarea" || widget.kind === "json") {
     const text = widget.kind === "json" && value !== null && value !== undefined
       ? JSON.stringify(value, null, 2)
@@ -1503,6 +1524,7 @@ function setNodeField(draft, name, value) {
 const GROUP_LABELS = {
   source: "source",
   llm: "model call",
+  detect: "local model",
   aggregate: "aggregate",
   sink: "database write",
 };
@@ -1635,12 +1657,22 @@ function renderSidePanel(nodeId) {
     );
   }
   for (const widget of spec.widgets || []) {
+    const input = widgetInput(widget, draft[widget.name], (value) =>
+      setNodeField(draft, widget.name, value)
+    );
+    // A checkbox grid cannot live inside the <label> `labelled` builds: nested
+    // labels make one click toggle the box twice.
     parts.push(
-      labelled(
-        widget.label || widget.name,
-        widgetInput(widget, draft[widget.name], (value) => setNodeField(draft, widget.name, value)),
-        { wide: widget.kind === "textarea" || widget.kind === "json" }
-      )
+      widget.kind === "multi"
+        ? el(
+            "div",
+            { class: "field-multi" },
+            el("span", { class: "field-label" }, widget.label || widget.name),
+            input
+          )
+        : labelled(widget.label || widget.name, input, {
+            wide: widget.kind === "textarea" || widget.kind === "json",
+          })
     );
     if (widget.help) parts.push(el("p", { class: "hint widget-help" }, widget.help));
   }

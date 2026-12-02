@@ -27,6 +27,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from . import media as media_mod
+from . import nudenet as nudenet_mod
 from .config import Settings
 from .db import Database
 from .llamacpp import ChatResult, LlamaClient, build_messages, image_to_data_url
@@ -46,6 +48,7 @@ from .schemas import (
     MediaKind,
     MediaStatus,
     NodeLevel,
+    NudenetNode,
     Output,
     OutputKind,
     Pipeline,
@@ -495,7 +498,9 @@ class GraphRunner:
             self.db.update_scene(scene.id, keyframe=str(dest))
 
     # -- frames ------------------------------------------------------------
-    def _image_limits(self, node: ImageNode | VideoNode) -> tuple[int | None, int | None]:
+    def _image_limits(
+        self, node: ImageNode | VideoNode | NudenetNode
+    ) -> tuple[int | None, int | None]:
         """Effective ``(max_side, max_pixels)`` for a node.
 
         Per-node values win; unset ones fall back to the settings, and 0 means
@@ -550,6 +555,29 @@ class GraphRunner:
             max_side=node.max_side,
             max_pixels=node.max_pixels,
         )
+
+    def scan_frames(
+        self,
+        item: MediaItem,
+        scene: Scene,
+        count: int,
+        max_side: int | None,
+        max_pixels: int | None,
+    ) -> list[Path]:
+        """Evenly spaced keyframes covering a scene (for detectors).
+
+        The middle of ``count`` equal slices, so a three-frame scan looks at the
+        start, middle and end of the scene. A still image is one frame however
+        many were asked for.
+        """
+
+        if item.kind is MediaKind.IMAGE:
+            return [self._image_frame(item, max_side, max_pixels)]
+        positions = [(index + 0.5) / count for index in range(count)]
+        return [
+            self.frame_for_position(item, scene, position, max_side, max_pixels)
+            for position in positions
+        ]
 
     def _image_frame(self, item: MediaItem, max_side: int | None, max_pixels: int | None) -> Path:
         """A still image, downscaled into the artifacts cache when needed."""
@@ -767,7 +795,8 @@ class _MediaRun:
         self.options = options
         self.scenes = list(scenes)
         self.levels = pipeline.levels()
-        self.memo: dict[tuple[str, int], Value] = {}
+        #: every output port of a node, per subject (one evaluation fills them all)
+        self.memo: dict[tuple[str, int], dict[str, Value]] = {}
         self.failures: dict[tuple[str, int], str] = {}
         self._locks: dict[tuple[str, int], asyncio.Lock] = {}
         self.stats = RunStats(media=1, scenes=len(self.scenes))
@@ -861,12 +890,23 @@ class _MediaRun:
         )
 
     # -- evaluation --------------------------------------------------------
-    async def value(self, node_id: str, scene: Scene | None) -> Value:
-        """Resolve a node's value for one subject (memoised, in-flight-safe).
+    async def value(self, node_id: str, scene: Scene | None, port: str | None = None) -> Value:
+        """One output port of a node for one subject (the first port by default)."""
+
+        values = await self.values(node_id, scene)
+        name = port or self.pipeline.node(node_id).spec.outputs[0].name
+        value = values.get(name)
+        if value is None:
+            raise PipelineError(f"{node_id} has no output port {name!r}")
+        return value
+
+    async def values(self, node_id: str, scene: Scene | None) -> dict[str, Value]:
+        """Resolve every output port of a node for one subject (memoised, in-flight-safe).
 
         A per-key lock means concurrent consumers of the same value (one
         caption feeding both the tag call and the media block) wait for a single
-        model call instead of firing two.
+        model call instead of firing two. A node that has several ports (a
+        detector exposes its tags *and* a readable text) computes them together.
         """
 
         key = self._subject_key(node_id, scene)
@@ -884,14 +924,14 @@ class _MediaRun:
                 raise PipelineError(self.failures[key])
             node = self.pipeline.node(node_id)
             try:
-                value = await self._compute(node, scene)
+                values = await self._compute(node, scene)
             except Exception as exc:
                 # Remember the failure so a fan-out of dependants does not
                 # retry the same broken call; the reason is reported per node.
                 self.failures[key] = str(exc)
                 raise
-            self.memo[key] = value
-            return value
+            self.memo[key] = values
+            return values
 
     async def _input_value(
         self, node: GraphNode, port_name: str, scene: Scene | None
@@ -913,27 +953,28 @@ class _MediaRun:
         if source_level is NodeLevel.scene:
             if scene is None:
                 raise PipelineError(f"{node.id}.{port_name} needs a scene")
-            return await self.value(edge.source, scene)
-        return await self.value(edge.source, None)
+            return await self.value(edge.source, scene, edge.source_port)
+        return await self.value(edge.source, None, edge.source_port)
 
-    async def _compute(self, node: GraphNode, scene: Scene | None) -> Value:
+    async def _compute(self, node: GraphNode, scene: Scene | None) -> dict[str, Value]:
         if isinstance(node, LiteralNode):
             self._record_done(node, None, cached=False)
-            return Value(node.id, NodeLevel.run, node_cache_key(node, None), node.text)
+            return {"text": Value(node.id, NodeLevel.run, node_cache_key(node, None), node.text)}
+
+        if isinstance(node, NudenetNode):
+            return await self._compute_nudenet(node, scene)
 
         if isinstance(node, TemplateNode):
-            return await self._compute_template(node, scene)
-
-        if isinstance(node, CombineNode):
-            return await self._compute_combine(node)
-
-        if isinstance(node, (PromptNode, ImageNode, VideoNode)):
-            return await self._compute_caption(node, scene)
-
-        if isinstance(node, TagsNode):
-            return await self._compute_tags(node, scene)
-
-        raise PipelineError(f"node {node.id} cannot be evaluated ({node.type})")
+            value = await self._compute_template(node, scene)
+        elif isinstance(node, CombineNode):
+            value = await self._compute_combine(node)
+        elif isinstance(node, (PromptNode, ImageNode, VideoNode)):
+            value = await self._compute_caption(node, scene)
+        elif isinstance(node, TagsNode):
+            value = await self._compute_tags(node, scene)
+        else:
+            raise PipelineError(f"node {node.id} cannot be evaluated ({node.type})")
+        return {node.spec.outputs[0].name: value}
 
     async def _compute_template(self, node: TemplateNode, scene: Scene | None) -> Value:
         parts: dict[str, str] = {}
@@ -959,7 +1000,7 @@ class _MediaRun:
         blocks: list[str] = []
         hashes: list[str] = []
         for scene in self.scenes:
-            value = await self.value(edge.source, scene)
+            value = await self.value(edge.source, scene, edge.source_port)
             if not value.text:
                 continue
             hashes.append(f"item:{value.hash}")
@@ -1004,14 +1045,17 @@ class _MediaRun:
             "additionalProperties": False,
         }
 
-    def _cached(self, node: GraphNode, scene: Scene | None, key: str) -> Value | None:
-        row = self.db.get_output(
+    def _cached_row(self, node: GraphNode, scene: Scene | None, key: str) -> Output | None:
+        return self.db.get_output(
             scope=self._level(node),
             media_id=self.item.id,
             scene_id=scene.id if scene else None,
             node_id=node.id,
             node_hash=key,
         )
+
+    def _cached(self, node: GraphNode, scene: Scene | None, key: str) -> Value | None:
+        row = self._cached_row(node, scene, key)
         if row is None:
             return None
         tags = None
@@ -1022,6 +1066,91 @@ class _MediaRun:
                 for name in row.data.get("tags", [])
             ]
         return Value(node.id, row.scope, row.node_hash, row.text, row.kind, tags=tags, output=row)
+
+    # -- detectors ---------------------------------------------------------
+    async def _compute_nudenet(
+        self, node: NudenetNode, scene: Scene | None
+    ) -> dict[str, Value]:
+        """Scan a scene with NudeNet and expose the hits as tags *and* as text.
+
+        No model call happens here, so the run works with llama.cpp down; the
+        only cost is ONNX inference on CPU (~50 ms a frame).
+        """
+
+        if scene is None:
+            raise PipelineError(f"{node.id} needs a scene to sample frames from")
+        level = self._level(node)
+        max_side, max_pixels = self.runner._image_limits(node)
+        frames = await asyncio.to_thread(
+            self.runner.scan_frames, self.item, scene, node.frames, max_side, max_pixels
+        )
+        model = nudenet_mod.model_name(node.model_path)
+        # The frames themselves take part in the hash: a re-encoded or longer
+        # media item invalidates the scan, not just an edit of the node.
+        fingerprint = "|".join(
+            [
+                self.item.path,
+                f"{self.item.mtime or 0}",
+                f"{scene.start:.3f}-{scene.end:.3f}",
+                *(path.name for path in frames),
+            ]
+        )
+        key = node_cache_key(
+            node,
+            model,
+            inputs=[f"scan:{fingerprint}"],
+            defaults={"image": [max_side, max_pixels]},
+        )
+        row = None if self._forced(node) else self._cached_row(node, scene, key)
+        if row is not None:
+            self._record_done(node, scene, cached=True)
+            return self._nudenet_values(node, level, key, row)
+
+        started = time.monotonic()
+        pairs = await asyncio.to_thread(
+            nudenet_mod.scan,
+            frames,
+            labels=node.labels,
+            min_confidence=node.min_confidence,
+            model_path=node.model_path,
+            resolution=node.inference_resolution,
+        )
+        row = self.db.upsert_output(
+            scope=level,
+            media_id=self.item.id,
+            scene_id=scene.id,
+            node_id=node.id,
+            node_name=node.name or node.id,
+            node_type=node.type,
+            kind=OutputKind.TAGS,
+            node_hash=key,
+            text=nudenet_mod.describe(pairs),
+            model=model,
+            data={
+                "tags": [name for name, _ in pairs],
+                "confidence": {name: score for name, score in pairs},
+                "frames": len(frames),
+            },
+            latency_ms=int((time.monotonic() - started) * 1000),
+        )
+        self._record_done(node, scene, cached=False)
+        return self._nudenet_values(node, level, key, row)
+
+    def _nudenet_values(
+        self, node: NudenetNode, level: NodeLevel, key: str, row: Output
+    ) -> dict[str, Value]:
+        """The two ports of a detector node, both read from the same saved row."""
+
+        data = row.data if isinstance(row.data, dict) else {}
+        confidence = data.get("confidence") or {}
+        tags = [
+            (str(name), float(confidence[name]) if name in confidence else None)
+            for name in data.get("tags", [])
+        ]
+        return {
+            "tags": Value(node.id, level, key, row.text, OutputKind.TAGS, tags=tags, output=row),
+            "text": Value(node.id, level, key, row.text, OutputKind.VALUE, output=row),
+        }
 
     async def _compute_caption(
         self, node: PromptNode | ImageNode | VideoNode, scene: Scene | None

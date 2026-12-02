@@ -11,10 +11,13 @@ multimodal GGUF served by `llama-server` works. Scenes are cut with ffmpeg.
   vocabulary, background jobs with progress bar and stop button.
 - **JSON API** (FastAPI) and a **CLI** (`oznach`) over the same engine.
 - **Graph pipeline** — typed nodes wired on a canvas
-  (`literal`, `template`, `prompt`, `image`, `video`, `tags`, `combine`,
-  `store_tags`, `store_field`). A node's level (*run* / *media* / *scene*) is
-  derived from its wiring, so one prompt runs per scene while a `combine` +
-  `prompt` pair produces a whole-video title.
+  (`literal`, `template`, `prompt`, `image`, `video`, `tags`, `nudenet`,
+  `combine`, `store_tags`, `store_field`). A node's level (*run* / *media* /
+  *scene*) is derived from its wiring, so one prompt runs per scene while a
+  `combine` + `prompt` pair produces a whole-video title.
+- **NudeNet detection** — an optional local ONNX model (`nudenet` node) that
+  flags nudity per scene, with a confidence floor and a label whitelist; its
+  hits become tags you can filter on, or text a prompt can read.
 - **Scene detection** with an adaptive target length, so one setting fits a
   30-second clip and a two-hour film.
 - **Tag extraction** from a user-editable danbooru-style vocabulary.
@@ -29,6 +32,12 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
 Requires `ffmpeg`/`ffprobe` on `PATH` and Python ≥ 3.11.
+
+The `nudenet` node needs an extra (a separate ONNX model, no GPU):
+
+```bash
+uv pip install --python .venv/bin/python -e ".[dev,nsfw]"
+```
 
 ## Quick start
 

@@ -684,6 +684,14 @@ button.tiny { padding: 0 6px; font-size: 12px; line-height: 18px; text-transform
 
 .graph-side label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .graph-side label.check { flex-direction: row; align-items: center; }
+.graph-side .field-multi { display: flex; flex-direction: column; gap: 4px; }
+.graph-side .field-multi .field-label { font-size: 13px; color: var(--muted); }
+.graph-side .multi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.graph-side .multi label.check { font-size: 12px; }
 .graph-side .w-input { width: 100%; }
 .graph-side textarea { font-family: var(--mono); font-size: 12px; }
 .graph-side .bad-input { border-color: var(--danger); }

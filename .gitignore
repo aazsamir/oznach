@@ -10,3 +10,4 @@ build/
 *.egg-info/
 oznach.json
 .env
+user/

@@ -1794,14 +1794,25 @@ async function loadNodeTypes() {
   state.nodeTypeList = payload.node_types;
   state.nodeSpecs = Object.fromEntries(payload.node_types.map((spec) => [spec.type, spec]));
   const palette = $("#node-palette");
-  const groups = ["source", "llm", "aggregate", "sink"];
+  // The palette is driven by the API, not by a list of groups here: a new
+  // group ("detect") must show up without touching this file. Unknown groups
+  // keep their API order at the end.
+  const known = ["source", "llm", "detect", "aggregate", "sink"];
+  const present = [...new Set(payload.node_types.map((spec) => spec.group))];
+  const groups = [
+    ...known.filter((group) => present.includes(group)),
+    ...present.filter((group) => !known.includes(group)),
+  ];
   palette.replaceChildren(
-    ...groups.flatMap((group) => {
-      const options = payload.node_types
-        .filter((spec) => spec.group === group)
-        .map((spec) => el("option", { value: spec.type }, spec.label));
-      return options;
-    })
+    ...groups.map((group) =>
+      el(
+        "optgroup",
+        { label: GROUP_LABELS[group] || group },
+        ...payload.node_types
+          .filter((spec) => spec.group === group)
+          .map((spec) => el("option", { value: spec.type }, spec.label))
+      )
+    )
   );
 }
 
